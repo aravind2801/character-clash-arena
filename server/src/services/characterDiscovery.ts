@@ -19,6 +19,52 @@ const REQUEST_HEADERS = {
   "User-Agent": "CharacterClashArena/1.0 (local game; contact: local)",
 };
 
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const CACHE_MAX_ENTRIES = 400;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const jsonCache = new Map<string, CacheEntry<unknown>>();
+const thumbnailCache = new Map<string, CacheEntry<string>>();
+const anilistCache = new Map<string, CacheEntry<unknown>>();
+
+function readCache<T>(
+  cache: Map<string, CacheEntry<T>>,
+  key: string
+): T | undefined {
+  const hit = cache.get(key);
+
+  if (!hit) {
+    return undefined;
+  }
+
+  if (hit.expiresAt <= Date.now()) {
+    cache.delete(key);
+    return undefined;
+  }
+
+  return hit.value;
+}
+
+function writeCache<T>(
+  cache: Map<string, CacheEntry<T>>,
+  key: string,
+  value: T
+): void {
+  if (cache.size >= CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+
+    if (oldest) {
+      cache.delete(oldest);
+    }
+  }
+
+  cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
 interface CharacterInfo {
   id: string;
   name: string;
@@ -140,8 +186,8 @@ interface WikipediaPage {
 interface WikipediaPagesResponse {
   query?: {
     pages?: Record<string, WikipediaPage>;
-    normalized?: Array<{ from?: string; to?: string }>;
-    redirects?: Array<{ from?: string; to?: string }>;
+    normalized?: Array<{ from?: string; to?: string; tofragment?: string }>;
+    redirects?: Array<{ from?: string; to?: string; tofragment?: string }>;
   };
 }
 
@@ -240,13 +286,73 @@ async function fetchWithTimeout(
   }
 }
 
-async function fetchJson<T>(url: string, attempt = 1): Promise<T> {
-  let response: Response;
+const WIKIMEDIA_URL =
+  /^https?:\/\/(?:[a-z0-9-]+\.)?(?:wikipedia|wikidata)\.org\//i;
+
+// Wikimedia APIs throttle bursty traffic aggressively. Serialise those calls
+// and keep a small gap between them; a 429 also triggers a short global
+// cooldown so parallel lookups do not keep hammering the same endpoint.
+let wikimediaQueue: Promise<void> = Promise.resolve();
+let wikimediaCooldownUntil = 0;
+
+async function respectWikimediaRateLimit(url: string): Promise<void> {
+  if (!WIKIMEDIA_URL.test(url)) {
+    return;
+  }
+
+  const previous = wikimediaQueue;
+  let release: () => void = () => {};
+
+  wikimediaQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  await previous;
 
   try {
-    response = await fetchWithTimeout(url, {
-      headers: REQUEST_HEADERS,
-    });
+    const cooldown = wikimediaCooldownUntil - Date.now();
+
+    if (cooldown > 0) {
+      await sleep(cooldown);
+    }
+
+    await sleep(100);
+  } finally {
+    release();
+  }
+}
+
+function noteWikimediaStatus(url: string, response: Response): void {
+  if (WIKIMEDIA_URL.test(url) && response.status === 429) {
+    wikimediaCooldownUntil = Math.max(
+      wikimediaCooldownUntil,
+      Date.now() + 2000
+    );
+  }
+}
+
+async function fetchJson<T>(url: string, attempt = 1): Promise<T> {
+  if (attempt === 1) {
+    const cached = readCache(jsonCache, url);
+
+    if (cached !== undefined) {
+      return cached as T;
+    }
+  }
+
+  const isWikimedia = WIKIMEDIA_URL.test(url);
+  let response: Response;
+
+  await respectWikimediaRateLimit(url);
+
+  try {
+    response = await fetchWithTimeout(
+      url,
+      {
+        headers: REQUEST_HEADERS,
+      },
+      isWikimedia ? 10000 : 15000
+    );
   } catch (error) {
     if (attempt < 4) {
       await sleep(500 * 2 ** (attempt - 1) + randomInt(250));
@@ -256,10 +362,16 @@ async function fetchJson<T>(url: string, attempt = 1): Promise<T> {
     throw error;
   }
 
-  if ((response.status === 429 || response.status >= 500) && attempt < 6) {
+  noteWikimediaStatus(url, response);
+
+  const maxAttempts = isWikimedia ? 3 : 4;
+
+  if ((response.status === 429 || response.status >= 500) && attempt < maxAttempts) {
     // Respect Retry-After when Wikipedia provides it; otherwise back off
-    // exponentially with a small jitter. This keeps bursty lookups reliable.
-    let delay = Math.min(500 * 2 ** (attempt - 1), 5000);
+    // exponentially with a small jitter. The total retry budget is capped so
+    // a persistent rate limit becomes a fast, visible shortfall instead of a
+    // request that approaches the client timeout.
+    let delay = Math.min(500 * 2 ** (attempt - 1), 2000);
     const retryAfter = response.headers.get("retry-after");
 
     if (retryAfter) {
@@ -267,9 +379,9 @@ async function fetchJson<T>(url: string, attempt = 1): Promise<T> {
       const retryDate = Date.parse(retryAfter);
 
       if (Number.isFinite(seconds)) {
-        delay = Math.max(delay, Math.min(seconds * 1000, 10000));
+        delay = Math.max(delay, Math.min(seconds * 1000, 2000));
       } else if (!Number.isNaN(retryDate)) {
-        delay = Math.max(delay, Math.min(retryDate - Date.now(), 10000));
+        delay = Math.max(delay, Math.min(retryDate - Date.now(), 2000));
       }
     }
 
@@ -281,7 +393,10 @@ async function fetchJson<T>(url: string, attempt = 1): Promise<T> {
     throw new Error(`Request failed with status ${response.status}: ${url}`);
   }
 
-  return (await response.json()) as T;
+  const data = (await response.json()) as T;
+  writeCache(jsonCache, url, data);
+
+  return data;
 }
 
 async function mapWithConcurrency<T, R>(
@@ -305,6 +420,32 @@ async function mapWithConcurrency<T, R>(
 
   await Promise.all(runners);
   return results;
+}
+
+/**
+ * Bound each discovery source so a throttled upstream can never push the
+ * overall request past the client timeout. The abandoned work is left to
+ * settle on its own; the roster uses whatever has been verified so far.
+ */
+function withDeadline<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${label} timed out after ${ms}ms`)),
+      ms
+    );
+  });
+
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  });
 }
 
 /* --------------------------------------------------------------------- RNG */
@@ -438,6 +579,24 @@ function hasCharacterCategory(
       !/\blists? of\b/i.test(title)
     );
   });
+}
+
+/**
+ * Reject files that are obviously artwork or metadata rather than a character
+ * portrait. Wikipedia occasionally returns constellation diagrams, logos, and
+ * maps for pages that share a character's name.
+ */
+function isUsableThumbnailUrl(source: string | undefined): boolean {
+  const value = source?.trim() ?? "";
+
+  if (!/^https:\/\/(?:upload|thumb)\.wikimedia\.org\//i.test(value)) {
+    return false;
+  }
+
+  return !/\.svg(?:\?|$)/i.test(value) &&
+    !/(?:constellation|IAU|logo|coat[_ ]of[_ ]arms|disambiguation)/i.test(
+      value
+    );
 }
 
 /* ----------------------------------------------------------------- Pokémon */
@@ -768,6 +927,16 @@ async function anilistRequest<T extends AniListEnvelope>(
   variables: Record<string, unknown>,
   attempt = 1
 ): Promise<T> {
+  const cacheKey = `${query}\u0000${JSON.stringify(variables)}`;
+
+  if (attempt === 1) {
+    const cached = readCache(anilistCache, cacheKey);
+
+    if (cached !== undefined) {
+      return cached as T;
+    }
+  }
+
   let response: Response;
 
   try {
@@ -797,7 +966,7 @@ async function anilistRequest<T extends AniListEnvelope>(
     const retryAfter = Number(response.headers.get("retry-after"));
     const delay =
       Number.isFinite(retryAfter) && retryAfter > 0
-        ? Math.min(retryAfter * 1000, 10000)
+        ? Math.min(retryAfter * 1000, 3000)
         : 1000 * attempt;
 
     await sleep(delay + randomInt(250));
@@ -819,6 +988,8 @@ async function anilistRequest<T extends AniListEnvelope>(
         .join("; ")}`
     );
   }
+
+  writeCache(anilistCache, cacheKey, data);
 
   return data;
 }
@@ -1173,7 +1344,12 @@ async function fetchWikipediaThumbnails(
         const source = page.thumbnail?.source?.trim();
         const title = page.title?.trim();
 
-        if (!source || !title || NON_CHARACTER_TITLE.test(title)) {
+        if (
+          !source ||
+          !title ||
+          NON_CHARACTER_TITLE.test(title) ||
+          !isUsableThumbnailUrl(source)
+        ) {
           continue;
         }
 
@@ -1194,6 +1370,12 @@ async function fetchWikipediaThumbnails(
           ...(data.query?.normalized ?? []),
           ...(data.query?.redirects ?? []),
         ]) {
+          // A section redirect means the image belongs to the whole list or
+          // group page, not to this individual character.
+          if (entry.tofragment) {
+            continue;
+          }
+
           const from = entry.from ? normalizeTitle(entry.from) : "";
           const to = entry.to ? normalizeTitle(entry.to) : "";
           const source = to ? batchThumbnails.get(to) : undefined;
@@ -1439,60 +1621,26 @@ async function fetchWikidataEntities(
       "|"
     )}&props=claims%7Clabels&languages=en&format=json&origin=*`;
 
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      try {
-        const response = await fetchWithTimeout(
-          url,
-          { headers: REQUEST_HEADERS },
-          15000
-        );
+    try {
+      const data = await fetchJson<WikidataEntitiesResponse>(url);
 
-        if (
-          (response.status === 429 || response.status >= 500) &&
-          attempt < 3
-        ) {
-          const retryAfter = Number(response.headers.get("retry-after"));
-          const delay =
-            Number.isFinite(retryAfter) && retryAfter > 0
-              ? Math.min(retryAfter * 1000, 10000)
-              : 1000 * attempt;
+      for (const [qid, entity] of Object.entries(data.entities ?? {})) {
+        const valuesFor = (property: string) =>
+          (entity.claims?.[property] ?? [])
+            .map((claim) => claim.mainsnak?.datavalue?.value?.id)
+            .filter((id): id is string => Boolean(id));
 
-          await sleep(delay + randomInt(250));
-          continue;
-        }
-
-        if (!response.ok) {
-          throw new Error(
-            `Wikidata lookup failed with status ${response.status}`
-          );
-        }
-
-        const data = (await response.json()) as WikidataEntitiesResponse;
-
-        for (const [qid, entity] of Object.entries(data.entities ?? {})) {
-          const valuesFor = (property: string) =>
-            (entity.claims?.[property] ?? [])
-              .map((claim) => claim.mainsnak?.datavalue?.value?.id)
-              .filter((id): id is string => Boolean(id));
-
-          result.set(qid, {
-            p31: valuesFor("P31"),
-            characters: valuesFor("P674"),
-            label: entity.labels?.en?.value,
-          });
-        }
-
-        break;
-      } catch (error) {
-        if (attempt >= 3) {
-          console.warn(
-            `Wikidata lookup failed for ${batch.length} items:`,
-            error
-          );
-        } else {
-          await sleep(500 * attempt + randomInt(250));
-        }
+        result.set(qid, {
+          p31: valuesFor("P31"),
+          characters: valuesFor("P674"),
+          label: entity.labels?.en?.value,
+        });
       }
+    } catch (error) {
+      console.warn(
+        `Wikidata lookup failed for ${batch.length} items:`,
+        error
+      );
     }
   }
 
@@ -1723,7 +1871,9 @@ async function discoverFromWikipedia(
       name,
       universe: topic,
       extract: "",
-      imageUrl: page.thumbnail?.source?.trim() ?? "",
+      imageUrl: isUsableThumbnailUrl(page.thumbnail?.source)
+        ? page.thumbnail?.source?.trim() ?? ""
+        : "",
     });
   }
 
@@ -1830,7 +1980,11 @@ export async function discover(
 
   try {
     addCharactersToPool(
-      await discoverFromAniList(trimmedTopic, requested),
+      await withDeadline(
+        discoverFromAniList(trimmedTopic, requested),
+        15000,
+        "AniList discovery"
+      ),
       pool,
       seenNames,
       seenIds
@@ -1842,7 +1996,11 @@ export async function discover(
   if (pool.length < requested) {
     try {
       addCharactersToPool(
-        await discoverFromWikidataCharacters(trimmedTopic, requested),
+        await withDeadline(
+          discoverFromWikidataCharacters(trimmedTopic, requested),
+          12000,
+          "Wikidata discovery"
+        ),
         pool,
         seenNames,
         seenIds
@@ -1858,7 +2016,11 @@ export async function discover(
   if (pool.length < requested) {
     try {
       addCharactersToPool(
-        await discoverFromWikipedia(trimmedTopic, requested),
+        await withDeadline(
+          discoverFromWikipedia(trimmedTopic, requested),
+          15000,
+          "Wikipedia discovery"
+        ),
         pool,
         seenNames,
         seenIds
