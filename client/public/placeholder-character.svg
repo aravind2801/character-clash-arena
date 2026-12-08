@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400" viewBox="0 0 400 400" role="img" aria-label="Character image unavailable">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#101A1A"/>
+      <stop offset="1" stop-color="#080D0D"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#00F0FF"/>
+      <stop offset="1" stop-color="#9B5CFF"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#bg)"/>
+  <circle cx="200" cy="158" r="62" fill="none" stroke="url(#glow)" stroke-width="4" opacity="0.75"/>
+  <path d="M92 352c0-66 48-118 108-118s108 52 108 118" fill="none" stroke="url(#glow)" stroke-width="4" opacity="0.75"/>
+  <text x="200" y="382" text-anchor="middle" fill="#00F0FF" font-family="Orbitron, monospace" font-size="15" letter-spacing="4" opacity="0.8">NO IMAGE</text>
+</svg>

@@ -1,0 +1,2 @@
+# Never upload local environment values or secrets to deployment source.
+.env*

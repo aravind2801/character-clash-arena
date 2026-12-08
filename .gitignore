@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+/client/node_modules/
+/server/node_modules/
+
+# Production builds
+/client/dist/
+/client/dist-ssr/
+/server/dist/
+
+# Environment variables
+/.env*
+/client/.env*
+/server/.env*
+!/.env.example
+!/client/.env.example
+!/server/.env.example
+
+# Vercel
+/.vercel
+/client/.vercel
+/server/.vercel
+
+# IDE
+/.vscode/
+/.client/.vscode/
+/.server/.vscode/
+
+# Logs
+/*.log
