@@ -421,6 +421,25 @@ function isPlausibleCharacterName(name: string): boolean {
   return true;
 }
 
+/**
+ * True when a Wikipedia page is categorised as a character page rather than
+ * an organization, work, object, or list. Used to veto redirects such as
+ * "Lucius Malfoy" -> "Death Eater" and "Scorpius Malfoy" -> the Cursed Child
+ * play poster, while still allowing "Rubeus Hagrid" -> "Hagrid".
+ */
+function hasCharacterCategory(
+  categories: Array<{ title?: string }> | undefined
+): boolean {
+  return (categories ?? []).some((category) => {
+    const title = category.title?.trim() ?? "";
+
+    return (
+      /^category:.*\bcharacters$/i.test(title) &&
+      !/\blists? of\b/i.test(title)
+    );
+  });
+}
+
 /* ----------------------------------------------------------------- Pokémon */
 
 /**
@@ -1141,19 +1160,26 @@ async function fetchWikipediaThumbnails(
     // pilicense=any is required for non-free character portraits (Harry
     // Potter, comics, film characters). The default "free" mode silently
     // drops almost all of them.
-    const url = `${WIKIPEDIA_API}?action=query&prop=pageimages&piprop=thumbnail&pithumbsize=400&pilicense=any&redirects=1&titles=${encodeURIComponent(
+    const url = `${WIKIPEDIA_API}?action=query&prop=pageimages%7Ccategories&piprop=thumbnail&pithumbsize=400&pilicense=any&cllimit=max&clshow=!hidden&redirects=1&titles=${encodeURIComponent(
       batch.join("|")
     )}&format=json&origin=*`;
 
     try {
       const data = await fetchJson<WikipediaPagesResponse>(url);
       const batchThumbnails = new Map<string, string>();
+      const requested = new Set(uniqueTitles.map(normalizeTitle));
 
       for (const page of Object.values(data.query?.pages ?? {})) {
         const source = page.thumbnail?.source?.trim();
         const title = page.title?.trim();
 
-        if (source && title && !NON_CHARACTER_TITLE.test(title)) {
+        if (!source || !title || NON_CHARACTER_TITLE.test(title)) {
+          continue;
+        }
+
+        const directCharacterPage = requested.has(normalizeTitle(title));
+
+        if (directCharacterPage || hasCharacterCategory(page.categories)) {
           batchThumbnails.set(normalizeTitle(title), source);
         }
       }

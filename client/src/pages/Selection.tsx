@@ -27,15 +27,21 @@ export const Selection = () => {
     setSubmitting(true);
 
     try {
-      const characters = await fetchCharacters(cleanTopic, characterCount);
+      const result = await fetchCharacters(cleanTopic, characterCount);
+      const characters = result.characters;
 
       if (characters.length === 0) {
         setError(`No characters found for "${cleanTopic}". Try another topic.`);
         return;
       }
 
+      const notice =
+        characters.length < result.requested
+          ? `Only ${characters.length} of ${result.requested} characters were found for "${cleanTopic}". You can still build teams and battle with this roster.`
+          : "";
+
       setTopic(cleanTopic);
-      initializeCharacters(characters);
+      initializeCharacters(characters, notice);
       navigate("/reveal");
     } catch (err) {
       const message =

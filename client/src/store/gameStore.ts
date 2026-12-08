@@ -39,10 +39,14 @@ export interface GameState {
   teams: TeamAssignment;
   battleResult: BattleResult;
   status: GameStatus;
+  discoveryNotice: string;
 
   setTopic: (topic: string) => void;
   setCharacterCount: (count: number) => void;
-  initializeCharacters: (characters: Character[]) => void;
+  initializeCharacters: (
+    characters: Character[],
+    discoveryNotice?: string
+  ) => void;
   revealCharacter: (characterId: string) => void;
   assignCharacterToTeam1: (character: Character) => void;
   assignCharacterToTeam2: (character: Character) => void;
@@ -136,6 +140,7 @@ export const useGameStore = create<GameState>()(
       teams: emptyTeams(),
       battleResult: emptyBattleResult(),
       status: "selecting",
+      discoveryNotice: "",
 
       setTopic: (topic) => set({ topic }),
 
@@ -144,7 +149,7 @@ export const useGameStore = create<GameState>()(
           characterCount: Math.min(Math.max(Math.trunc(count) || 10, 1), 30),
         }),
 
-      initializeCharacters: (characters) =>
+      initializeCharacters: (characters, discoveryNotice) =>
         set(() => {
           const roster = dedupeCharacters(characters);
 
@@ -156,6 +161,7 @@ export const useGameStore = create<GameState>()(
             teams: { team1: [], team2: [], unassigned: [...roster] },
             battleResult: emptyBattleResult(),
             status: "revealing",
+            discoveryNotice: discoveryNotice?.trim() ?? "",
           };
         }),
 
@@ -204,13 +210,14 @@ export const useGameStore = create<GameState>()(
           teams: emptyTeams(),
           battleResult: emptyBattleResult(),
           status: "selecting",
+          discoveryNotice: "",
         }),
 
       setStatus: (status) => set({ status }),
     }),
     {
       name: "character-clash-arena-state",
-      version: 2,
+      version: 3,
       migrate: (persisted) => {
         const state = (persisted ?? {}) as Partial<GameState>;
 
@@ -225,6 +232,7 @@ export const useGameStore = create<GameState>()(
           teams: emptyTeams(),
           battleResult: emptyBattleResult(),
           status: "selecting",
+          discoveryNotice: "",
         } as GameState;
       },
     }

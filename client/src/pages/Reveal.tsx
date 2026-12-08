@@ -3,7 +3,8 @@ import { useGame } from "../store";
 import { Navbar } from "../components/Navbar";
 
 export const Reveal = () => {
-  const { characters, revealed, revealCharacter, setStatus } = useGame();
+  const { characters, revealed, revealCharacter, setStatus, discoveryNotice } =
+    useGame();
   const navigate = useNavigate();
 
   const goToGallery = () => {
@@ -65,6 +66,12 @@ export const Reveal = () => {
             team building begins.
           </p>
         </header>
+
+        {discoveryNotice && (
+          <p className="arena-notice" role="status">
+            {discoveryNotice}
+          </p>
+        )}
 
         <section className="arena-panel reveal-progress">
           <div className="reveal-progress__meta">

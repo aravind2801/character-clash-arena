@@ -33,6 +33,17 @@ interface ApiCharacter {
   thumbnail?: { source?: string };
 }
 
+interface ApiMeta {
+  requested?: number;
+  returned?: number;
+}
+
+export interface CharacterDiscoveryResult {
+  characters: Character[];
+  requested: number;
+  returned: number;
+}
+
 export interface BattleCharacter {
   name: string;
   universe: string;
@@ -162,15 +173,18 @@ function dedupeCharacters(characters: Character[]): Character[] {
 export async function fetchCharacters(
   topic: string,
   characterCount: number
-): Promise<Character[]> {
-  const data = await requestJson<{ characters?: ApiCharacter[] }>(
+): Promise<CharacterDiscoveryResult> {
+  const data = await requestJson<{
+    characters?: ApiCharacter[];
+    meta?: ApiMeta;
+  }>(
     `/discover-characters?fresh=${Date.now()}`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ topic, characterCount }),
     },
-    45000
+    60000
   );
 
   if (!Array.isArray(data.characters)) {
@@ -180,8 +194,18 @@ export async function fetchCharacters(
   const normalized = data.characters.map((raw, index) =>
     normalizeCharacter(raw, index, topic)
   );
+  const characters = shuffle(dedupeCharacters(normalized));
+  const requested =
+    typeof data.meta?.requested === "number" &&
+    Number.isFinite(data.meta.requested)
+      ? data.meta.requested
+      : characterCount;
 
-  return shuffle(dedupeCharacters(normalized));
+  return {
+    characters,
+    requested,
+    returned: characters.length,
+  };
 }
 
 /**
