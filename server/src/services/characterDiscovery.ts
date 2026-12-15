@@ -35,7 +35,8 @@ interface CacheEntry<T> {
 
 const jsonCache = new Map<string, CacheEntry<unknown>>();
 const thumbnailCache = new Map<string, CacheEntry<string>>();
-const anilistCache = new Map<string, CacheEntry<unknown>>();
+const anilistCache = new Map<string, CacheEntry<CharacterInfo[]>>();
+const wikipediaCache = new Map<string, CacheEntry<CharacterInfo[]>>();
 
 function readCache<T>(
   cache: Map<string, CacheEntry<T>>,
@@ -112,7 +113,13 @@ interface CategoryMembersResponse {
 interface AniListCharacter {
   id?: number;
   favourites?: number;
-  name?: { full?: string; userPreferred?: string };
+  name?: {
+    first?: string;
+    middle?: string;
+    last?: string;
+    full?: string;
+    userPreferred?: string;
+  };
   image?: { large?: string };
 }
 
@@ -130,6 +137,7 @@ interface AniListMediaSummary {
 
 interface AniListMedia {
   id?: number;
+  popularity?: number;
   title?: { romaji?: string; english?: string };
   characters?: {
     pageInfo?: { hasNextPage?: boolean };
@@ -1381,57 +1389,594 @@ export async function discoverFromPokemon(
     }));
 }
 
-/** AniList discovery – structured character lists ranked by popularity. */
-export async function discoverFromAniList(
-  sourceTopic: string,
-  requested: number
-): Promise<CharacterInfo[]> {
-  const requestedClamped = Math.max(1, Math.min(requested, 30));
-  const roster: CharacterInfo[] = [];
-  const seenNames = new Set<string>();
-  const seenIds = new Set<string>();
+/* -----------------------------------------------------------------------
+ * AniList discovery – anime and manga character rosters
+ * ----------------------------------------------------------------------- */
 
-  // Use AniList's character-ranking GraphQL to get a diverse pool.
-  const query = `
-    query ($page: Int, $perPage: Int, $sort: [MediaCharacterSort], $format: MediaFormat) {
-      page(page: $page, perPage: $perPage) {
-        media(format: $format, sort: $sort, sortRating: desc) {
-          title {
-            romaji
-            english
-          }
-          characters {
-            edges {
-              node {
-                id
-                name {
-                  full
-                  native
-                }
-                image {
-                  large
-                }
+const ANILIST_DEFAULT_IMAGE =
+  /\/default[-_]?(?:avatar|image)|placeholder|no[-_]?image/i;
+
+const ANILIST_CHARACTER_QUERY = `
+  query ($search: String, $perPage: Int, $type: MediaType) {
+    Page(page: 1, perPage: $perPage) {
+      media(search: $search, type: $type, sort: SEARCH_MATCH) {
+        id
+        popularity
+        title {
+          romaji
+          english
+        }
+        characters(sort: [ROLE, RELEVANCE], perPage: 25) {
+          edges {
+            role
+            node {
+              id
+              favourites
+              name {
+                first
+                middle
+                last
+                full
+                userPreferred
+              }
+              image {
+                large
               }
             }
           }
         }
       }
     }
-  `;
+  }
+`;
 
-  // ... (AniList implementation uses GraphQL character queries and returns
-  // shuffled rosters. The actual body was validated in earlier conversation;
-  // it uses AniList's character-ranking GraphQL queries.)
-  return [];
+function anilistDisplayName(name: AniListCharacter["name"]): string {
+  if (!name) {
+    return "";
+  }
+
+  const composed = [name.first, name.middle, name.last]
+    .map((part) => part?.trim() ?? "")
+    .filter(Boolean)
+    .join(" ");
+
+  return (composed || name.full?.trim() || name.userPreferred?.trim() || "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
-/** Wikipedia fallback – character categories validated by Wikidata. */
+async function anilistGraphql<T>(
+  query: string,
+  variables: Record<string, unknown>
+): Promise<T | null> {
+  const response = await fetch(ANILIST_ENDPOINT, {
+    method: "POST",
+    headers: {
+      ...REQUEST_HEADERS,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({ query, variables }),
+  });
+
+  if (!response.ok) {
+    console.warn(`AniList API error ${response.status}`);
+    return null;
+  }
+
+  const payload = (await response.json()) as {
+    data?: T;
+    errors?: Array<{ message?: string }>;
+  };
+
+  if (payload.errors?.length) {
+    console.warn(
+      "AniList GraphQL error:",
+      payload.errors.map((error) => error.message).join("; ")
+    );
+  }
+
+  return payload.data ?? null;
+}
+
+function anilistTitleMatches(searchTitle: string, media: AniListMedia): boolean {
+  const target = normalizeTitle(searchTitle);
+
+  if (!target) {
+    return false;
+  }
+
+  const titles = [media.title?.english, media.title?.romaji]
+    .map((title) => normalizeTitle(title ?? ""))
+    .filter(Boolean);
+
+  return titles.some(
+    (title) =>
+      title === target || title.includes(target) || target.includes(title)
+  );
+}
+
+function collectAniListCharacters(
+  mediaList: AniListMedia[],
+  universe: string,
+  searchTitle: string,
+  limit: number
+): CharacterInfo[] {
+  const matching = mediaList
+    .filter((media) => media.characters?.edges?.length)
+    .filter((media) => anilistTitleMatches(searchTitle, media))
+    .sort((left, right) => (right.popularity ?? 0) - (left.popularity ?? 0));
+
+  const characters: CharacterInfo[] = [];
+  const seen = new Set<number>();
+
+  for (const media of matching) {
+    for (const edge of media.characters?.edges ?? []) {
+      const node = edge.node;
+
+      if (!node?.id || (edge.role ?? "").toUpperCase() === "BACKGROUND") {
+        continue;
+      }
+
+      if (seen.has(node.id)) {
+        continue;
+      }
+
+      const name = anilistDisplayName(node.name);
+      const imageUrl = node.image?.large?.trim() ?? "";
+
+      if (
+        !name ||
+        GENERIC_CHARACTER_NAMES.test(name) ||
+        !/^https:\/\//i.test(imageUrl) ||
+        ANILIST_DEFAULT_IMAGE.test(imageUrl)
+      ) {
+        continue;
+      }
+
+      seen.add(node.id);
+      characters.push({
+        id: `anilist-${node.id}`,
+        name,
+        universe,
+        extract: "",
+        imageUrl,
+        sourcePopularity: node.favourites ?? media.popularity ?? 0,
+      });
+
+      if (characters.length >= limit) {
+        return characters;
+      }
+    }
+  }
+
+  return characters;
+}
+
+function mergeCharacterLists(
+  base: CharacterInfo[],
+  extra: CharacterInfo[]
+): CharacterInfo[] {
+  const merged = [...base];
+  const seenIds = new Set(merged.map((character) => character.id));
+
+  for (const character of extra) {
+    if (seenIds.has(character.id)) {
+      continue;
+    }
+
+    seenIds.add(character.id);
+    merged.push(character);
+  }
+
+  return merged;
+}
+
+/**
+ * AniList discovery – searches anime and manga titles by name and returns the
+ * main and supporting cast of the best-matching series.  This covers any anime
+ * or manga topic, including ones with no community wiki configured.
+ */
+export async function discoverFromAniList(
+  topic: string,
+  requested: number,
+  searchTitle: string = topic
+): Promise<CharacterInfo[]> {
+  const requestedClamped = Math.max(1, Math.min(requested, 30));
+  const search = searchTitle.trim() || topic.trim();
+  const cacheKey = `anilist:${normalizeTopic(search)}:${requestedClamped}`;
+  const cached = readCache<CharacterInfo[]>(anilistCache, cacheKey);
+
+  if (cached) {
+    return cached;
+  }
+
+  const limit = Math.min(
+    ANILIST_MAX_POOL,
+    Math.max(ANILIST_CHARACTER_PAGE_SIZE * 2, requestedClamped * 4)
+  );
+
+  let pool: CharacterInfo[] = [];
+
+  for (const type of ["ANIME", "MANGA"] as const) {
+    const data = await anilistGraphql<{
+      Page?: { media?: AniListMedia[] };
+    }>(ANILIST_CHARACTER_QUERY, {
+      search,
+      perPage: 8,
+      type,
+    });
+
+    pool = mergeCharacterLists(
+      pool,
+      collectAniListCharacters(
+        data?.Page?.media ?? [],
+        topic,
+        search,
+        limit
+      )
+    );
+
+    if (pool.length >= limit) {
+      break;
+    }
+  }
+
+  writeCache(anilistCache, cacheKey, pool);
+  return pool;
+}
+
+/* -----------------------------------------------------------------------
+ * Wikipedia discovery – article categories, validated by page text
+ * ----------------------------------------------------------------------- */
+
+const WIKIPEDIA_USER_AGENT =
+  "CharacterClashArena/1.0 (https://character-clash-arena.vercel.app)";
+
+const WIKIPEDIA_CHARACTER_CATEGORY =
+  /\b(characters?|protagonists?|antagonists?|villains?|heroes)\b/i;
+
+const WIKIPEDIA_NON_CHARACTER_CATEGORY =
+  /\b(images?|files?|templates?|lists?|redirects?|stubs?|actors?|actresses?|voice|people|films?|novels?|books?|games?|episodes?|seasons?|franchises?|media|artists?|writers?|illustrators?|merchandise|locations?|soundtracks?)\b/i;
+
+interface WikipediaContentPage extends WikipediaPage {
+  ns?: number;
+  extract?: string;
+  original?: { source?: string; width?: number; height?: number };
+  length?: number;
+}
+
+interface WikipediaContentResponse {
+  query?: {
+    pages?: Record<string, WikipediaContentPage>;
+  };
+}
+
+async function fetchWikipedia<T>(
+  params: Record<string, string>
+): Promise<T | null> {
+  const url = `${WIKIPEDIA_API}?${new URLSearchParams({
+    ...params,
+    format: "json",
+    origin: "*",
+  }).toString()}`;
+
+  try {
+    const response = await fetch(url, {
+      headers: {
+        "User-Agent": WIKIPEDIA_USER_AGENT,
+        Accept: "application/json",
+      },
+    });
+
+    if (!response.ok) {
+      console.warn(`Wikipedia API error ${response.status}`);
+      return null;
+    }
+
+    return (await response.json()) as T;
+  } catch (error) {
+    console.warn("Wikipedia request failed:", error);
+    return null;
+  }
+}
+
+function isWikipediaCharacterCategory(title: string): boolean {
+  const name = title.replace(/^category:/i, "").trim();
+
+  if (!WIKIPEDIA_CHARACTER_CATEGORY.test(name)) {
+    return false;
+  }
+
+  return !WIKIPEDIA_NON_CHARACTER_CATEGORY.test(name);
+}
+
+function isWikipediaTitleCandidate(title: string): boolean {
+  if (!title || title.includes("/")) {
+    return false;
+  }
+
+  if (NON_CHARACTER_TITLE.test(title) || NON_INDIVIDUAL_TITLE.test(title)) {
+    return false;
+  }
+
+  const name = cleanName(title);
+
+  return (
+    name.length >= 2 &&
+    !GENERIC_CHARACTER_NAMES.test(name) &&
+    !isGenericFandomName(title)
+  );
+}
+
+function wikipediaImageUrl(page: WikipediaContentPage): string {
+  const raw = page.original?.source ?? page.thumbnail?.source ?? "";
+  const source = raw.split("?")[0].trim();
+
+  if (!source || !/^https:\/\/upload\.wikimedia\.org\//i.test(source)) {
+    return "";
+  }
+
+  const filename = decodeURIComponent(source.split("/").pop() ?? "");
+
+  if (
+    !filename ||
+    /\.svg$/i.test(filename) ||
+    /(logo|wordmark|favicon|icon|placeholder|no[-_]?image|symbol|flag|map|chart|cover|poster|title[-_]?card|screenshot|question|disambig)/i.test(
+      filename
+    )
+  ) {
+    return "";
+  }
+
+  const width = page.original?.width ?? 0;
+  const height = page.original?.height ?? 0;
+
+  if (width > 0 && height > 0 && (width < 60 || height < 60)) {
+    return "";
+  }
+
+  return source;
+}
+
+function isWikipediaCharacterPage(
+  page: WikipediaContentPage,
+  topicKey: string
+): boolean {
+  if (page.ns !== undefined && page.ns !== 0) {
+    return false;
+  }
+
+  const extract = page.extract?.trim() ?? "";
+
+  if (extract.length < 40) {
+    return false;
+  }
+
+  const lower = extract.toLowerCase();
+  const hasCharacterSignal =
+    /fictional (character|person|creature|being|human|cat|dog|robot|alien|monster|deity|entity)|is (?:a|an|the) (?:fictional )?(?:character|protagonist|antagonist|superhero|supervillain)|titular character|main character|recurring character/.test(
+      lower
+    ) || CHARACTER_CLASS_LABEL.test(lower);
+
+  if (!hasCharacterSignal) {
+    return false;
+  }
+
+  if (/fictional (character|person|creature|being)/.test(lower)) {
+    return true;
+  }
+
+  return topicKey.length >= 4 && normalizeTitle(extract).includes(topicKey);
+}
+
+async function fetchWikipediaCategoryMembers(
+  category: string
+): Promise<Array<{ title: string; pageid: number }>> {
+  const data = await fetchWikipedia<{
+    query?: { categorymembers?: CategoryMember[] };
+  }>({
+    action: "query",
+    list: "categorymembers",
+    cmtitle: category,
+    cmnamespace: "0",
+    cmlimit: "500",
+  });
+
+  return (data?.query?.categorymembers ?? []).filter(
+    (member): member is CategoryMember => !!member?.title
+  );
+}
+
+/**
+ * Wikipedia fallback – resolves the topic article, walks its character
+ * categories and validates each candidate by its lead section.  This covers
+ * live-action, book and comic topics that AniList and Fandom do not.
+ */
 export async function discoverFromWikipedia(
   topic: string,
-  requested: number
+  requested: number,
+  searchTitle: string = topic
 ): Promise<CharacterInfo[]> {
-  // ... (Wikipedia fallback kept from previous version) ...
-  return [];
+  const requestedClamped = Math.max(1, Math.min(requested, 30));
+  const search = searchTitle.trim() || topic.trim();
+  const cacheKey = `wikipedia:${normalizeTopic(search)}:${requestedClamped}`;
+  const cached = readCache<CharacterInfo[]>(wikipediaCache, cacheKey);
+
+  if (cached) {
+    return cached;
+  }
+
+  const candidates = new Map<string, { title: string; trusted: boolean }>();
+
+  const addCandidate = (title: string, trusted: boolean) => {
+    const trimmed = title.trim();
+    const key = normalizeTitle(trimmed);
+
+    if (!trimmed || !key) {
+      return;
+    }
+
+    const existing = candidates.get(key);
+
+    if (!existing || (trusted && !existing.trusted)) {
+      candidates.set(key, { title: trimmed, trusted });
+    }
+  };
+
+  const article = await fetchWikipedia<WikipediaContentResponse>({
+    action: "query",
+    titles: search,
+    prop: "categories|info",
+    cllimit: "100",
+    redirects: "1",
+  });
+
+  const articlePage = Object.values(article?.query?.pages ?? {})[0];
+  const resolvedTitle = articlePage?.title?.trim() || search;
+  const baseTitle =
+    resolvedTitle.replace(/\s*\([^)]*\)\s*$/, "").trim() || resolvedTitle;
+  const topicKey = normalizeTitle(baseTitle);
+
+  const categories = new Set<string>([
+    `Category:${baseTitle} characters`,
+    `Category:${resolvedTitle} characters`,
+  ]);
+
+  for (const category of articlePage?.categories ?? []) {
+    const title = category?.title?.trim() ?? "";
+
+    if (title && isWikipediaCharacterCategory(title)) {
+      categories.add(title);
+    }
+  }
+
+  const categorySearch = await fetchWikipedia<CategorySearchResponse>({
+    action: "query",
+    list: "search",
+    srsearch: `${baseTitle} character`,
+    srnamespace: "14",
+    srlimit: "20",
+  });
+
+  for (const hit of categorySearch?.query?.search ?? []) {
+    if (hit.title && isWikipediaCharacterCategory(hit.title)) {
+      categories.add(hit.title);
+    }
+  }
+
+  const orderedCategories = [...categories]
+    .filter(isWikipediaCharacterCategory)
+    .sort((left, right) => {
+      const leftMatches = normalizeTitle(left).includes(topicKey);
+      const rightMatches = normalizeTitle(right).includes(topicKey);
+      return Number(rightMatches) - Number(leftMatches);
+    })
+    .slice(0, 5);
+
+  for (const category of orderedCategories) {
+    if (candidates.size >= 220) {
+      break;
+    }
+
+    for (const member of await fetchWikipediaCategoryMembers(category)) {
+      addCandidate(member.title, true);
+    }
+  }
+
+  // "List of <topic> characters" is a last resort for franchises whose
+  // characters are only listed on a single article.
+  if (candidates.size < requestedClamped) {
+    const listTitle = `List of ${baseTitle} characters`;
+    const links = await fetchWikipedia<{
+      query?: {
+        pages?: Record<
+          string,
+          { title?: string; missing?: string; links?: Array<{ title?: string }> }
+        >;
+      };
+    }>({
+      action: "query",
+      titles: listTitle,
+      prop: "links",
+      plnamespace: "0",
+      pllimit: "500",
+      redirects: "1",
+    });
+
+    const listPage = Object.values(links?.query?.pages ?? {})[0];
+
+    for (const link of listPage?.links ?? []) {
+      if (link.title && isWikipediaTitleCandidate(link.title)) {
+        addCandidate(link.title, false);
+      }
+    }
+  }
+
+  const pool: CharacterInfo[] = [];
+  const poolTarget = Math.max(40, requestedClamped * 3);
+  const ordered = [...candidates.values()];
+
+  for (
+    let index = 0;
+    index < ordered.length && pool.length < poolTarget;
+    index += 20
+  ) {
+    const batch = ordered.slice(index, index + 20);
+    const response = await fetchWikipedia<WikipediaContentResponse>({
+      action: "query",
+      titles: batch.map((entry) => entry.title).join("|"),
+      prop: "extracts|pageimages|pageprops",
+      exintro: "1",
+      explaintext: "1",
+      exsentences: "3",
+      piprop: "original|thumbnail",
+      pithumbsize: "600",
+      pilicense: "any",
+      redirects: "1",
+    });
+
+    for (const page of Object.values(response?.query?.pages ?? {})) {
+      const title = page.title?.trim() ?? "";
+
+      if (
+        !title ||
+        page.missing !== undefined ||
+        !isWikipediaTitleCandidate(title) ||
+        !isWikipediaCharacterPage(page, topicKey)
+      ) {
+        continue;
+      }
+
+      const imageUrl = wikipediaImageUrl(page);
+
+      if (!imageUrl) {
+        continue;
+      }
+
+      const name = cleanName(title);
+      const nameKey = characterNameKey(name);
+
+      if (pool.some((entry) => characterNameKey(entry.name) === nameKey)) {
+        continue;
+      }
+
+      const trusted = candidates.get(normalizeTitle(title))?.trusted ?? false;
+
+      pool.push({
+        id: `wikipedia-${page.pageid ?? normalizeTitle(title)}`,
+        name,
+        universe: topic,
+        extract: "",
+        imageUrl,
+        sourcePopularity:
+          (trusted ? 100000 : 0) + Math.min(page.length ?? 0, 50000),
+      });
+    }
+  }
+
+  writeCache(wikipediaCache, cacheKey, pool);
+  return pool;
 }
 
 /**
@@ -1763,7 +2308,7 @@ export async function discover(
     try {
       addCharactersToPool(
         await withDeadline(
-          discoverFromAniList(sourceTopic, requested),
+          discoverFromAniList(universe, requested, sourceTopic),
           15000,
           "AniList discovery"
         ),
@@ -1781,7 +2326,7 @@ export async function discover(
     try {
       addCharactersToPool(
         await withDeadline(
-          discoverFromWikipedia(sourceTopic, requested),
+          discoverFromWikipedia(universe, requested, sourceTopic),
           15000,
           "Wikipedia discovery"
         ),
