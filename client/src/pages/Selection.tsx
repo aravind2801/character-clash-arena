@@ -4,7 +4,7 @@ import { useGame } from "../store";
 import { fetchCharacters } from "../services/characterService";
 import { Navbar } from "../components/Navbar";
 
-const COUNT_OPTIONS = [6, 8, 10, 12, 16, 20];
+const COUNT_OPTIONS = [5, 6, 8, 10, 12, 15, 16, 20];
 
 export const Selection = () => {
   const { topic, characterCount, setTopic, setCharacterCount, initializeCharacters } =

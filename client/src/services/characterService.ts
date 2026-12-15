@@ -125,8 +125,9 @@ function normalizeCharacter(
 
 /**
  * Fisher-Yates shuffle. Returns a new array and never mutates the input.
- * The server already shuffles rosters; this keeps display order random even
- * if a proxy or an older backend response is involved.
+ * The server randomises which characters are selected; this second,
+ * independent shuffle randomises the reveal order. Keeping the two separate
+ * stops rarity or discovery order from leaking into the reveal sequence.
  */
 function shuffle<T>(items: readonly T[]): T[] {
   const result = [...items];

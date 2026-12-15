@@ -109,31 +109,6 @@ interface CategoryMembersResponse {
   continue?: { cmcontinue?: string };
 }
 
-interface PokemonListItem {
-  name: string;
-  url: string;
-}
-
-interface PokemonListResponse {
-  count?: number;
-  results?: PokemonListItem[];
-}
-
-interface PokemonSpecies {
-  id?: number;
-  name?: string;
-  names?: Array<{ name?: string; language?: { name?: string } }>;
-  flavor_text_entries?: Array<{
-    flavor_text?: string;
-    language?: { name?: string };
-  }>;
-}
-
-interface PokemonCandidate {
-  id: number;
-  slug: string;
-}
-
 interface AniListCharacter {
   id?: number;
   favourites?: number;
@@ -777,48 +752,619 @@ function parsePokemonId(url: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-/** Pokémon use PokéAPI exclusively. */
+/* --- PokéAPI types -------------------------------------------------------- */
+
+interface EvolutionChainNode {
+  species?: { name?: string; url?: string };
+  evolves_to?: EvolutionChainNode[];
+}
+
+interface EvolutionChainResponse {
+  id?: number;
+  chain?: EvolutionChainNode;
+}
+
+interface EvolutionChainListResponse {
+  results?: Array<{ url?: string }>;
+}
+
+interface PokemonTypeSlot {
+  slot?: number;
+  type?: { name?: string };
+}
+
+interface PokemonStatSlot {
+  base_stat?: number;
+}
+
+interface PokemonApiResponse {
+  id?: number;
+  name?: string;
+  types?: PokemonTypeSlot[];
+  stats?: PokemonStatSlot[];
+  sprites?: {
+    other?: {
+      "official-artwork"?: { front_default?: string | null };
+    };
+  };
+}
+
+interface PokemonSpeciesResponse {
+  id?: number;
+  name?: string;
+  is_legendary?: boolean;
+  is_mythical?: boolean;
+  generation?: { name?: string };
+  names?: Array<{ name?: string; language?: { name?: string } }>;
+}
+
+type PokemonTier = "average" | "strong" | "exceptional";
+
+interface PokemonLeaf {
+  name: string;
+  id: number;
+}
+
+interface PokemonCandidate {
+  speciesName: string;
+  /** Evolution-chain id – used to guarantee one Pokémon per family. */
+  familyKey: string;
+  displayName: string;
+  artworkUrl: string;
+  types: string[];
+  generation: string;
+  baseStatTotal: number;
+  isLegendary: boolean;
+  isMythical: boolean;
+  tier: PokemonTier;
+}
+
+const POKEAPI_POOL_MULTIPLIER = 4;
+const POKEAPI_MIN_POOL = 24;
+const POKEAPI_MAX_POOL = 64;
+const POKEAPI_CHAIN_CONCURRENCY = 8;
+const POKEAPI_ENRICH_CONCURRENCY = 6;
+
+/**
+ * Typed views over the shared unknown cache. PokéAPI species, chains, and
+ * forms are static data, so caching them makes repeat games fast without ever
+ * caching a generated roster.
+ */
+function readPokemonCache<T>(key: string): T | undefined {
+  const hit = jsonCache.get(key);
+
+  if (!hit) {
+    return undefined;
+  }
+
+  if (hit.expiresAt <= Date.now()) {
+    jsonCache.delete(key);
+    return undefined;
+  }
+
+  return hit.value as T;
+}
+
+function writePokemonCache<T>(key: string, value: T): void {
+  if (jsonCache.size >= CACHE_MAX_ENTRIES) {
+    const oldest = jsonCache.keys().next().value;
+
+    if (oldest) {
+      jsonCache.delete(oldest);
+    }
+  }
+
+  jsonCache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+/** Formats a PokéAPI slug ("mr-mime") into a safe fallback display name. */
+function formatPokemonSlug(slug: string): string {
+  return slug
+    .split("-")
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+/**
+ * Loads every evolution-chain id once. Chains are static data, so caching the
+ * index keeps repeat games fast without caching any roster.
+ */
+async function getPokemonEvolutionChainIds(): Promise<number[]> {
+  const cacheKey = "pokemon:evolution-chain-ids";
+  const cached = readPokemonCache<number[]>(cacheKey);
+
+  if (cached && cached.length > 0) {
+    return cached;
+  }
+
+  const data = await fetchJson<EvolutionChainListResponse>(
+    `${POKEAPI_BASE}/evolution-chain?limit=1000`
+  );
+
+  const ids = (data.results ?? [])
+    .map((entry) => (entry.url ? parsePokemonId(entry.url) : null))
+    .filter((id): id is number => id !== null);
+
+  if (ids.length > 0) {
+    writePokemonCache(cacheKey, ids);
+  }
+
+  return ids;
+}
+
+async function getPokemonEvolutionChain(
+  chainId: number
+): Promise<EvolutionChainNode | null> {
+  const cacheKey = `pokemon:evolution-chain:${chainId}`;
+  const cached = readPokemonCache<EvolutionChainNode>(cacheKey);
+
+  if (cached) {
+    return cached;
+  }
+
+  const data = await fetchJson<EvolutionChainResponse>(
+    `${POKEAPI_BASE}/evolution-chain/${chainId}`
+  );
+
+  if (!data.chain) {
+    return null;
+  }
+
+  writePokemonCache(cacheKey, data.chain);
+  return data.chain;
+}
+
+/** Collects only the species that cannot evolve any further (final forms). */
+function collectFinalEvolutions(
+  node: EvolutionChainNode,
+  out: PokemonLeaf[] = []
+): PokemonLeaf[] {
+  const name = node.species?.name;
+  const url = node.species?.url;
+  const children = node.evolves_to ?? [];
+
+  if (children.length === 0) {
+    const id = url ? parsePokemonId(url) : null;
+
+    if (name && id !== null) {
+      out.push({ name, id });
+    }
+
+    return out;
+  }
+
+  for (const child of children) {
+    collectFinalEvolutions(child, out);
+  }
+
+  return out;
+}
+
+/** Runs async work with a bounded number of parallel workers. */
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+
+  async function run(): Promise<void> {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index]);
+    }
+  }
+
+  const workers = Array.from(
+    { length: Math.min(Math.max(1, limit), items.length) },
+    () => run()
+  );
+
+  await Promise.all(workers);
+  return results;
+}
+
+/**
+ * Enriches a final-evolution species with real typing, base-stat total,
+ * legendary/mythical flags, generation, and official artwork.
+ */
+async function buildPokemonCandidate(
+  leaf: PokemonLeaf,
+  familyKey: string
+): Promise<PokemonCandidate | null> {
+  const pokemonCacheKey = `pokemon:mon:${leaf.id}`;
+  const speciesCacheKey = `pokemon:species:${leaf.id}`;
+
+  let pokemon = readPokemonCache<PokemonApiResponse>(pokemonCacheKey);
+  let species = readPokemonCache<PokemonSpeciesResponse>(speciesCacheKey);
+
+  if (!pokemon || !species) {
+    const [pokemonData, speciesData] = await Promise.all([
+      pokemon
+        ? Promise.resolve(pokemon)
+        : fetchJson<PokemonApiResponse>(`${POKEAPI_BASE}/pokemon/${leaf.id}`),
+      species
+        ? Promise.resolve(species)
+        : fetchJson<PokemonSpeciesResponse>(
+            `${POKEAPI_BASE}/pokemon-species/${leaf.id}`
+          ),
+    ]);
+
+    pokemon = pokemonData;
+    species = speciesData;
+
+    if (pokemon.id) {
+      writePokemonCache(pokemonCacheKey, pokemon);
+    }
+
+    if (species.id) {
+      writePokemonCache(speciesCacheKey, species);
+    }
+  }
+
+  if (!pokemon.id || !species.id) {
+    console.warn(`Skipping Pokémon "${leaf.name}" – incomplete PokéAPI data.`);
+    return null;
+  }
+
+  const types = (pokemon.types ?? [])
+    .slice()
+    .sort((left, right) => (left.slot ?? 0) - (right.slot ?? 0))
+    .map((slot) => slot.type?.name ?? "")
+    .filter(Boolean);
+
+  const baseStatTotal = (pokemon.stats ?? []).reduce(
+    (total, stat) => total + (stat.base_stat ?? 0),
+    0
+  );
+
+  const englishName = species.names?.find(
+    (entry) => entry.language?.name === "en"
+  )?.name;
+
+  const displayName =
+    englishName?.trim() || formatPokemonSlug(species.name ?? leaf.name);
+
+  const artworkUrl =
+    pokemon.sprites?.other?.["official-artwork"]?.front_default ||
+    `${POKEAPI_ARTWORK_BASE}/${pokemon.id}.png`;
+
+  const isLegendary = species.is_legendary === true;
+  const isMythical = species.is_mythical === true;
+
+  let tier: PokemonTier;
+
+  if (isLegendary || isMythical || baseStatTotal >= 540) {
+    tier = "exceptional";
+  } else if (baseStatTotal >= 460) {
+    tier = "strong";
+  } else {
+    tier = "average";
+  }
+
+  return {
+    speciesName: species.name ?? leaf.name,
+    familyKey,
+    displayName,
+    artworkUrl,
+    types,
+    generation: species.generation?.name ?? "unknown",
+    baseStatTotal,
+    isLegendary,
+    isMythical,
+    tier,
+  };
+}
+
+/**
+ * Picks candidates while preferring unused primary types and generations.
+ * The input is already shuffled, and the result is shuffled again, so tier
+ * grouping never leaks into the reveal order.
+ */
+function pickPokemonWithDiversity(
+  candidates: PokemonCandidate[],
+  count: number,
+  usedTypes: Set<string>,
+  usedGenerations: Set<string>
+): PokemonCandidate[] {
+  if (count <= 0) {
+    return [];
+  }
+
+  const remaining = shuffle(candidates);
+  const picked: PokemonCandidate[] = [];
+
+  const take = (accept: (candidate: PokemonCandidate) => boolean) => {
+    let index = 0;
+
+    while (index < remaining.length && picked.length < count) {
+      const candidate = remaining[index];
+
+      if (!accept(candidate)) {
+        index += 1;
+        continue;
+      }
+
+      picked.push(candidate);
+      remaining.splice(index, 1);
+
+      const primaryType = candidate.types[0];
+
+      if (primaryType) {
+        usedTypes.add(primaryType);
+      }
+
+      usedGenerations.add(candidate.generation);
+    }
+  };
+
+  // First pass: a new primary type and a new generation.
+  take((candidate) => {
+    const primaryType = candidate.types[0];
+    return (
+      !primaryType ||
+      (!usedTypes.has(primaryType) &&
+        !usedGenerations.has(candidate.generation))
+    );
+  });
+
+  // Second pass: at least a new primary type.
+  take((candidate) => {
+    const primaryType = candidate.types[0];
+    return !primaryType || !usedTypes.has(primaryType);
+  });
+
+  // Final pass: accept whatever is left.
+  take(() => true);
+
+  return shuffle(picked);
+}
+
+/**
+ * Pokémon discovery exclusively through PokéAPI.
+ *
+ * Evolution chains are inspected so only final evolutions are considered, and
+ * at most one Pokémon per evolutionary family is ever returned. Legendary and
+ * mythical Pokémon are capped to a small share of the roster, while average,
+ * strong, and exceptional Pokémon are mixed together.
+ */
 export async function discoverFromPokemon(
   sourceTopic: string,
   requested: number
 ): Promise<CharacterInfo[]> {
-  const requestedClamped = Math.max(1, Math.min(requested, 30));
-  const roster: CharacterInfo[] = [];
-  const seenIds = new Set<string>();
+  const requestedClamped = Math.max(
+    1,
+    Math.min(Math.trunc(requested) || 10, 30)
+  );
 
-  let offset = 0;
-  while (roster.length < requestedClamped) {
-    const url = `${POKEAPI_BASE}/pokemon?limit=100&offset=${offset}`;
-    try {
-      const data = await fetchJson<{ count: number; results?: { name: string; url: string }[] }>(
-        url
-      );
+  const chainIds = await getPokemonEvolutionChainIds();
 
-      for (const item of data.results ?? []) {
-        if (roster.length >= requestedClamped) break;
-        const id = parsePokemonId(item.url);
-        if (id !== null && !seenIds.has(`pokemon-${id}`)) {
-          seenIds.add(`pokemon-${id}`);
-          roster.push({
-            id: `pokemon-${id}`,
-            name: item.name.replace(/-./g, (c) => c.toUpperCase()),
-            universe: sourceTopic,
-            extract: "",
-            imageUrl: `/placeholder-character.svg`,
-            sourcePopularity: 0,
-          });
+  if (chainIds.length === 0) {
+    throw new Error("PokéAPI evolution data is unavailable right now.");
+  }
+
+  const poolTarget = Math.min(
+    POKEAPI_MAX_POOL,
+    Math.max(requestedClamped * POKEAPI_POOL_MULTIPLIER, POKEAPI_MIN_POOL)
+  );
+
+  const shuffledChainIds = shuffle(chainIds);
+  const candidates: PokemonCandidate[] = [];
+  const seenFamilies = new Set<string>();
+
+  for (
+    let cursor = 0;
+    cursor < shuffledChainIds.length && candidates.length < poolTarget;
+    cursor += POKEAPI_CHAIN_CONCURRENCY
+  ) {
+    const batch = shuffledChainIds.slice(
+      cursor,
+      cursor + POKEAPI_CHAIN_CONCURRENCY
+    );
+
+    const chains = await runWithConcurrency(
+      batch,
+      POKEAPI_CHAIN_CONCURRENCY,
+      async (chainId) => {
+        try {
+          return { chainId, chain: await getPokemonEvolutionChain(chainId) };
+        } catch (error) {
+          console.warn(`PokéAPI evolution chain ${chainId} failed:`, error);
+          return { chainId, chain: null };
         }
       }
+    );
 
-      offset += 100;
-    } catch (error) {
-      console.warn(`PokéAPI discovery failed:`, error);
-      break;
+    const leaves: Array<{ leaf: PokemonLeaf; familyKey: string }> = [];
+
+    for (const { chainId, chain } of chains) {
+      if (!chain) {
+        continue;
+      }
+
+      const familyKey = String(chainId);
+
+      if (seenFamilies.has(familyKey)) {
+        continue;
+      }
+
+      const finalEvolutions = collectFinalEvolutions(chain);
+
+      if (finalEvolutions.length === 0) {
+        continue;
+      }
+
+      seenFamilies.add(familyKey);
+
+      // One final evolution per family guarantees that no game can contain
+      // two Pokémon from the same evolutionary family.
+      leaves.push({
+        leaf: finalEvolutions[randomInt(0, finalEvolutions.length)],
+        familyKey,
+      });
+    }
+
+    const enriched = await runWithConcurrency(
+      leaves,
+      POKEAPI_ENRICH_CONCURRENCY,
+      async ({ leaf, familyKey }) => {
+        try {
+          return await buildPokemonCandidate(leaf, familyKey);
+        } catch (error) {
+          console.warn(`PokéAPI lookup for "${leaf.name}" failed:`, error);
+          return null;
+        }
+      }
+    );
+
+    for (const candidate of enriched) {
+      if (candidate) {
+        candidates.push(candidate);
+      }
     }
   }
 
-  // Shuffle to randomise the roster on every game.
-  return shuffle(roster.slice(0, requestedClamped));
+  if (candidates.length === 0) {
+    throw new Error("PokéAPI returned no usable Pokémon right now.");
+  }
+
+  const usedTypes = new Set<string>();
+  const usedGenerations = new Set<string>();
+  const selected: PokemonCandidate[] = [];
+  const selectedFamilies = new Set<string>();
+
+  const remember = (picks: PokemonCandidate[]) => {
+    for (const candidate of picks) {
+      selected.push(candidate);
+      selectedFamilies.add(candidate.familyKey);
+    }
+  };
+
+  // Legendary and mythical Pokémon stay a small, capped share of the roster
+  // and only appear occasionally rather than in every single game.
+  const legendaryPool = candidates.filter(
+    (candidate) => candidate.isLegendary || candidate.isMythical
+  );
+  const desiredLegendary = Math.max(1, Math.round(requestedClamped * 0.15));
+  const legendaryCap = Math.min(
+    3,
+    legendaryPool.length,
+    Math.floor(requestedClamped / 3)
+  );
+  const legendaryTarget =
+    legendaryCap > 0
+      ? randomInt(0, Math.min(legendaryCap, desiredLegendary) + 1)
+      : 0;
+
+  remember(
+    pickPokemonWithDiversity(
+      legendaryPool,
+      legendaryTarget,
+      usedTypes,
+      usedGenerations
+    )
+  );
+
+  const regularPool = candidates.filter(
+    (candidate) =>
+      !candidate.isLegendary &&
+      !candidate.isMythical &&
+      !selectedFamilies.has(candidate.familyKey)
+  );
+
+  const remainingCount = requestedClamped - selected.length;
+  let averageTarget = Math.round(remainingCount * 0.45);
+  let strongTarget = Math.round(remainingCount * 0.35);
+  let exceptionalTarget =
+    remainingCount - averageTarget - strongTarget;
+
+  // Guarantee at least one average and one strong Pokémon when the roster is
+  // large enough and the data allows it.
+  if (remainingCount >= 3) {
+    averageTarget = Math.max(1, averageTarget);
+    strongTarget = Math.max(1, strongTarget);
+    exceptionalTarget = Math.max(
+      0,
+      remainingCount - averageTarget - strongTarget
+    );
+  }
+
+  const averagePool = regularPool.filter(
+    (candidate) => candidate.tier === "average"
+  );
+  const strongPool = regularPool.filter(
+    (candidate) => candidate.tier === "strong"
+  );
+  const exceptionalPool = regularPool.filter(
+    (candidate) => candidate.tier === "exceptional"
+  );
+
+  remember(
+    pickPokemonWithDiversity(
+      averagePool,
+      averageTarget,
+      usedTypes,
+      usedGenerations
+    )
+  );
+  remember(
+    pickPokemonWithDiversity(
+      strongPool,
+      strongTarget,
+      usedTypes,
+      usedGenerations
+    )
+  );
+  remember(
+    pickPokemonWithDiversity(
+      exceptionalPool,
+      exceptionalTarget,
+      usedTypes,
+      usedGenerations
+    )
+  );
+
+  // Fill any shortfall from the remaining pool so the requested count is met
+  // whenever enough valid Pokémon were discovered. Legendary and mythical
+  // Pokémon are excluded here so they can never exceed the small capped share.
+  if (selected.length < requestedClamped) {
+    const leftovers = candidates.filter(
+      (candidate) =>
+        !candidate.isLegendary &&
+        !candidate.isMythical &&
+        !selectedFamilies.has(candidate.familyKey)
+    );
+
+    remember(
+      pickPokemonWithDiversity(
+        leftovers,
+        requestedClamped - selected.length,
+        usedTypes,
+        usedGenerations
+      )
+    );
+  }
+
+  if (selected.length < requestedClamped) {
+    console.warn(
+      `Pokémon discovery returned ${selected.length} of ${requestedClamped} ` +
+        `requested characters because the verified pool was too small.`
+    );
+  }
+
+  // Selection order is randomised separately from the client's reveal order.
+  return shuffle(selected)
+    .slice(0, requestedClamped)
+    .map((candidate) => ({
+      id: `pokemon-${candidate.speciesName}`,
+      name: candidate.displayName,
+      universe: sourceTopic,
+      extract: "",
+      imageUrl: candidate.artworkUrl,
+    }));
 }
 
 /** AniList discovery – structured character lists ranked by popularity. */
