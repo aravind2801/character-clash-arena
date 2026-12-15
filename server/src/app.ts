@@ -28,6 +28,10 @@ const localOrigins = isProduction
 
 const allowedOrigins = new Set([...localOrigins, ...configuredOrigins]);
 const localOriginPattern = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+// Vercel preview deployments get a fresh subdomain per commit. Allow this
+// project's previews (and nothing else) so pull requests are testable.
+const previewOriginPattern =
+  /^https:\/\/character-clash-arena(?:-[a-z0-9-]+)?\.vercel\.app$/i;
 
 app.use(
   helmet({
@@ -41,6 +45,7 @@ app.use(
       if (
         !origin ||
         allowedOrigins.has(origin) ||
+        (isProduction && previewOriginPattern.test(origin)) ||
         (!isProduction && localOriginPattern.test(origin))
       ) {
         callback(null, true);
