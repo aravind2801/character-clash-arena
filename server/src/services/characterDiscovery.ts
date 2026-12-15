@@ -433,8 +433,22 @@ const FANDOM_NON_CHARACTER_CATEGORIES = new Set([
 const FANDOM_CHARACTER_CATEGORY =
   /\b(characters?|rangers?|heroes|hero|villains?|protagonists?|antagonists?|ninjas?|pirates?|saiyans?|aliens?|mutants?|deities|gods?|demons?|monsters?|creatures?|robots?|androids?)\b/i;
 
+/**
+ * Wikis name their non-character categories inconsistently: "Episodes",
+ * "Episodes from season 2 (Oggy and the Cockroaches)", "Episode Galleries".
+ * Matching the whole name misses most of them, so episodes, seasons, galleries,
+ * images, and similar artefacts are rejected by pattern instead.
+ */
+const FANDOM_NON_CHARACTER_CATEGORY_PATTERN =
+  /\b(episodes?|seasons?|serials?|galler(?:y|ies)|images?|videos?|screenshots?|title ?cards?|covers?|files?|templates?|stubs?|maintenance|hidden categories|site administration|soundtracks?|merchandise|transcripts?)\b/i;
+
 function isNonCharacterFandomCategory(title: string): boolean {
-  return FANDOM_NON_CHARACTER_CATEGORIES.has(fandomCategoryName(title));
+  const name = fandomCategoryName(title);
+
+  return (
+    FANDOM_NON_CHARACTER_CATEGORIES.has(name) ||
+    FANDOM_NON_CHARACTER_CATEGORY_PATTERN.test(name)
+  );
 }
 
 function isCharacterFandomCategory(title: string): boolean {
@@ -1420,6 +1434,79 @@ export async function discoverFromWikipedia(
   return [];
 }
 
+/**
+ * Discovers character categories on a wiki by search. Hard-coded category names
+ * go stale (Shinchan files almost everything under "Category:Character", Oggy
+ * under "Category:Characters in Oggy and the Cockroaches"), so the configured
+ * list is extended with categories the wiki itself labels as characters.
+ */
+const FANDOM_CATEGORY_NAME_ACCEPT =
+  /\b(characters?|heroes|villains?|protagonists?|antagonists?|deuteragonists?|tritagonists?|cameos?|crossovers?|recurring|supporting|minor|main)\b/i;
+
+const FANDOM_CATEGORY_NAME_REJECT =
+  /\b(images?|galler(?:y|ies)|stubs?|templates?|files?|videos?|art|cover|promo|title ?cards?|screenshots?|maintenance|hidden|site|wiki|episodes?|seasons?|series|soundtracks?|games?|merchandise|real people|food|family)\b/i;
+
+async function findFandomCharacterCategories(
+  subdomain: string
+): Promise<string[]> {
+  const cacheKey = `fandom:character-categories:${subdomain}`;
+  const cached = readPokemonCache<string[]>(cacheKey);
+
+  if (cached) {
+    return cached;
+  }
+
+  const found = new Map<string, string>();
+
+  for (const term of ["character"]) {
+    try {
+      const data = await fetchJson<{
+        query?: { search?: Array<{ title?: string; ns?: number }> };
+      }>(
+        fandomApiUrl(subdomain, {
+          action: "query",
+          list: "search",
+          srsearch: term,
+          srnamespace: "14",
+          srlimit: "50",
+        })
+      );
+
+      for (const entry of data.query?.search ?? []) {
+        const title = entry.title?.trim() ?? "";
+
+        if (!/^category:/i.test(title)) {
+          continue;
+        }
+
+        const name = fandomCategoryName(title);
+
+        if (
+          !FANDOM_CATEGORY_NAME_ACCEPT.test(name) ||
+          FANDOM_CATEGORY_NAME_REJECT.test(name) ||
+          FANDOM_NON_CHARACTER_CATEGORIES.has(name)
+        ) {
+          continue;
+        }
+
+        if (!found.has(name)) {
+          found.set(name, title);
+        }
+      }
+    } catch (error) {
+      console.warn(
+        `Fandom category search failed for ${subdomain}/${term}:`,
+        error
+      );
+    }
+  }
+
+  const categories = [...found.values()].slice(0, 6);
+  writePokemonCache(cacheKey, categories);
+
+  return categories;
+}
+
 /** Fandom community-wiki fallback.  Queries category members and Mostlinked
  * rankings, validates pages through categories, page length, title, and
  * images, then ranks by linkValue * 10000 + pageLength. */
@@ -1433,146 +1520,157 @@ async function discoverFromFandom(
     return [];
   }
 
-  // 1. Pull category members from the wiki's character categories.
+  // 1. Pull category members from the wiki's character categories.  The
+  //    configured list is extended with categories the wiki itself labels as
+  //    characters, since several wikis file everyone under a differently
+  //    named or singular category.  Both steps stop as soon as enough members
+  //    have been collected so a large wiki does not blow the request budget.
   const primary = new Map<string, string>(); // normalised title -> canonical title
+  const memberTarget = Math.max(150, requested * 8);
+  const seenCategories = new Set<string>();
 
-  for (const category of config.categories) {
-    const members = await fetchFandomCategoryMembers(
-      config.subdomain,
-      category
-    );
+  const collectCategoryMembers = async (list: ReadonlyArray<string>) => {
+    for (const category of list) {
+      if (primary.size >= memberTarget) {
+        return;
+      }
 
-    for (const [key, title] of members) {
-      if (!primary.has(key)) {
-        primary.set(key, title);
+      const categoryKey = fandomCategoryName(category);
+
+      if (seenCategories.has(categoryKey)) {
+        continue;
+      }
+
+      seenCategories.add(categoryKey);
+
+      const members = await fetchFandomCategoryMembers(
+        config.subdomain,
+        category
+      );
+
+      for (const [key, title] of members) {
+        if (!primary.has(key)) {
+          primary.set(key, title);
+        }
       }
     }
+  };
 
-    if (primary.size >= 1200) {
-      break;
-    }
+  await collectCategoryMembers(config.categories);
+
+  if (primary.size < memberTarget) {
+    await collectCategoryMembers(
+      await findFandomCharacterCategories(config.subdomain)
+    );
   }
 
   // 2. Pull Mostlinked rankings as a popularity signal.
   const linked = await fetchFandomMostLinked(config.subdomain, 1200);
+  const linkedEntries = [...linked.entries()].sort((a, b) => b[1] - a[1]);
 
-  // 3. Rank candidates by linkValue * 10000 + pageLength.
-  const addCandidate = (
-    title: string,
-    linkValue: number
-  ): void => {
-    const key = normalizeTitle(title);
-    const existing = candidates.get(key);
+  // 3. Rank category members first.  Editors filed these under a character
+  //    category, which is far more reliable than raw link counts: several
+  //    wikis list thousands of dead comic-book or merchandise pages in
+  //    Mostlinked, and those used to fill the entire sample.
+  const categoryCandidates = [...primary.values()]
+    .filter(isFandomTitleCandidate)
+    .map((title) => ({
+      title,
+      linkValue: linked.get(normalizeTitle(title)) ?? 0,
+    }))
+    .sort((a, b) => b.linkValue - a.linkValue);
 
-    if (!existing) {
-      candidates.set(key, { title, linkValue });
-      return;
-    }
+  // Mostlinked entries outside the categories remain a last resort for wikis
+  // with weak categories (Power Rangers), but only after real candidates.
+  const linkedOnlyCandidates = linkedEntries
+    .slice(0, 200)
+    .filter(([key]) => !primary.has(key) && isFandomTitleCandidate(key))
+    .map(([key, value]) => ({ title: key, linkValue: value }));
 
-    if (linkValue > existing.linkValue) {
-      existing.linkValue = linkValue;
-    }
-  };
-
-  const candidates = new Map<string, { title: string; linkValue: number }>();
-
-  // Add candidates that appear in both the category list and Mostlinked.
-  const linkedEntries = [...linked.entries()].sort(
-    (a, b) => b[1] - a[1]
-  );
-
-  for (const [key, value] of linkedEntries) {
-    const title = primary.get(key);
-    if (title && isFandomTitleCandidate(title)) {
-      addCandidate(title, value);
-    }
-  }
-
-  // Add all primary category members.
-  for (const title of primary.values()) {
-    if (isFandomTitleCandidate(title)) {
-      addCandidate(title, linked.get(normalizeTitle(title)) ?? 0);
-    }
-  }
-
-  // Add Mostlinked entries outside the primary categories (useful on wikis
-  // with weak character categories such as Power Rangers).
-  for (const [key, value] of linkedEntries.slice(0, 200)) {
-    if (isFandomTitleCandidate(key)) {
-      addCandidate(key, value);
-    }
-  }
-
-  // Sort candidates by popularity and keep the top 80.
-  const ordered = [...candidates.values()]
-    .sort((a, b) => b.linkValue - a.linkValue)
-    .slice(0, 80);
-
-  // Fetch full page data (images, categories, length) for the top candidates.
-  const pages = await fetchFandomPages(config.subdomain, ordered.map((e) => e.title));
+  const sampleLimit = Math.min(320, Math.max(120, requested * 8));
+  const ordered = [
+    ...categoryCandidates,
+    ...linkedOnlyCandidates,
+  ].slice(0, sampleLimit);
 
   const popularity = new Map(
     ordered.map((entry) => [normalizeTitle(entry.title), entry.linkValue])
   );
 
+  // 4. Fetch page data in batches and stop once enough usable characters have
+  //    been validated.  Dead pages and episode articles are common, so the
+  //    sample has to be walked instead of trusting the top 80 titles.
   const pool: CharacterInfo[] = [];
+  const poolTarget = Math.max(40, requested * 3);
 
-  for (const page of pages) {
-    const title = page.title?.trim() ?? "";
-
-    if (
-      !title ||
-      page.ns !== 0 ||
-      page.missing !== undefined ||
-      page.redirect !== undefined ||
-      !isFandomTitleCandidate(title)
-    ) {
-      continue;
-    }
-
-    const categories = (page.categories ?? [])
-      .filter((category): category is { title: string } => !!category?.title)
-      .map((category) => category.title ?? "");
-
-    // Reject pages that are not individual-character categories.
-    if (categories.some(isNonCharacterFandomCategory)) {
-      continue;
-    }
-
-    // For Power Rangers, also reject Japanese Super Sentai pages that lack
-    // a Power Rangers categorisation.
-    const hasSentaiCategory = categories.some((category) =>
-      /\bsentai\b/i.test(category)
-    );
-    const hasPowerRangersCategory = categories.some((category) =>
-      /\b(?:pr|power rangers)\b/i.test(category)
+  for (
+    let index = 0;
+    index < ordered.length && pool.length < poolTarget;
+    index += 20
+  ) {
+    const pages = await fetchFandomPages(
+      config.subdomain,
+      ordered.slice(index, index + 20).map((entry) => entry.title)
     );
 
-    if (hasSentaiCategory && !hasPowerRangersCategory) {
-      continue;
+    for (const page of pages) {
+      const title = page.title?.trim() ?? "";
+
+      if (
+        !title ||
+        page.ns !== 0 ||
+        page.missing !== undefined ||
+        page.redirect !== undefined ||
+        !isFandomTitleCandidate(title)
+      ) {
+        continue;
+      }
+
+      const categories = (page.categories ?? [])
+        .filter((category): category is { title: string } => !!category?.title)
+        .map((category) => category.title ?? "");
+
+      // Reject pages that are not individual-character categories.
+      if (categories.some(isNonCharacterFandomCategory)) {
+        continue;
+      }
+
+      // For Power Rangers, also reject Japanese Super Sentai pages that lack
+      // a Power Rangers categorisation.
+      const hasSentaiCategory = categories.some((category) =>
+        /\bsentai\b/i.test(category)
+      );
+      const hasPowerRangersCategory = categories.some((category) =>
+        /\b(?:pr|power rangers)\b/i.test(category)
+      );
+
+      if (hasSentaiCategory && !hasPowerRangersCategory) {
+        continue;
+      }
+
+      // Reject pages shorter than 400 bytes (likely infobox-only or redirect).
+      if ((page.length ?? 0) < 400) {
+        continue;
+      }
+
+      // Validate the image is a usable character portrait.
+      const imageUrl = isUsableFandomImage(page);
+      if (!imageUrl) {
+        continue;
+      }
+
+      const linkValue = popularity.get(normalizeTitle(title)) ?? 0;
+
+      pool.push({
+        id: `fandom-${config.subdomain}-${page.pageid ?? normalizeTitle(title)}`,
+        name: cleanName(title),
+        universe: topic,
+        extract: "",
+        imageUrl,
+        sourcePopularity:
+          linkValue * 10000 + Math.min(page.length ?? 0, 100000),
+      });
     }
-
-    // Reject pages shorter than 400 bytes (likely infobox-only or redirect).
-    if ((page.length ?? 0) < 400) {
-      continue;
-    }
-
-    // Validate the image is a usable character portrait.
-    const imageUrl = isUsableFandomImage(page);
-    if (!imageUrl) {
-      continue;
-    }
-
-    const linkValue = popularity.get(normalizeTitle(title)) ?? 0;
-
-    pool.push({
-      id: `fandom-${config.subdomain}-${page.pageid ?? normalizeTitle(title)}`,
-      name: cleanName(title),
-      universe: topic,
-      extract: "",
-      imageUrl,
-      sourcePopularity: linkValue * 10000 + Math.min(page.length ?? 0, 100000),
-    });
   }
 
   return pool;
@@ -1696,17 +1794,10 @@ export async function discover(
     }
   }
 
-  // 4. Pokémon via PokéAPI (already handled above, but kept as safety net).
-  if (pool.length < requested) {
-    try {
-      const pokemon = await discoverFromPokemon(sourceTopic, requested);
-      addCharactersToPool(pokemon, pool, seenNames, seenIds);
-    } catch (error) {
-      console.warn(`PokéAPI discovery failed for "${sourceTopic}":`, error);
-    }
-  }
-
-  // 5. Select and randomise the roster.
+  // 4. Select and randomise the roster.  There is deliberately no Pokémon
+  //    fallback here: filling a Tom and Jerry or Shinchan roster with Pikachu
+  //    relatives is a wrong answer, and a shortfall is reported to the client
+  //    instead of silently swapping universes.
   const roster = pickRoster(pool, requested);
 
   // Remove the internal ranking hint before returning to the client.
