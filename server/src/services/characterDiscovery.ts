@@ -1479,32 +1479,81 @@ async function anilistGraphql<T>(
   return payload.data ?? null;
 }
 
-function anilistTitleMatches(searchTitle: string, media: AniListMedia): boolean {
+const ANILIST_LEADING_ARTICLES = new Set(["the", "a", "an"]);
+
+/**
+ * Scores how well a media title answers the requested topic.
+ *
+ * 0 – the topic names the franchise: the title is the topic, starts with it
+ *     (optionally after a leading article like "The"), or the topic is a more
+ *     specific form of the title.
+ * 1 – the topic only appears somewhere inside a longer, different title
+ *     ("Fushigi na Melmo" for "Melmo").  Safe only when nothing scored 0,
+ *     otherwise a Pokémon movie whose subtitle ends in "Marvel" would be
+ *     served as a Marvel anime.
+ * 2 – no match.
+ */
+function anilistTitleMatchTier(
+  searchTitle: string,
+  media: AniListMedia
+): number {
   const target = normalizeTitle(searchTitle);
 
   if (!target) {
-    return false;
+    return 2;
   }
 
-  const titles = [media.title?.english, media.title?.romaji]
-    .map((title) => normalizeTitle(title ?? ""))
-    .filter(Boolean);
+  const targetTokens = target.split(" ");
+  let best = 2;
 
-  return titles.some(
-    (title) =>
-      title === target || title.includes(target) || target.includes(title)
-  );
+  for (const rawTitle of [media.title?.english, media.title?.romaji]) {
+    const title = normalizeTitle(rawTitle ?? "");
+
+    if (!title) {
+      continue;
+    }
+
+    if (title === target) {
+      return 0;
+    }
+
+    let titleTokens = title.split(" ");
+
+    while (
+      titleTokens.length > targetTokens.length &&
+      ANILIST_LEADING_ARTICLES.has(titleTokens[0])
+    ) {
+      titleTokens = titleTokens.slice(1);
+    }
+
+    const normalizedTitle = titleTokens.join(" ");
+
+    if (
+      normalizedTitle === target ||
+      normalizedTitle.startsWith(`${target} `) ||
+      target.startsWith(`${normalizedTitle} `)
+    ) {
+      return 0;
+    }
+
+    if (` ${title} `.includes(` ${target} `)) {
+      best = Math.min(best, 1);
+    }
+  }
+
+  return best;
 }
 
 function collectAniListCharacters(
   mediaList: AniListMedia[],
   universe: string,
   searchTitle: string,
-  limit: number
+  limit: number,
+  tier: number
 ): CharacterInfo[] {
   const matching = mediaList
     .filter((media) => media.characters?.edges?.length)
-    .filter((media) => anilistTitleMatches(searchTitle, media))
+    .filter((media) => anilistTitleMatchTier(searchTitle, media) === tier)
     .sort((left, right) => (right.popularity ?? 0) - (left.popularity ?? 0));
 
   const characters: CharacterInfo[] = [];
@@ -1598,28 +1647,44 @@ export async function discoverFromAniList(
 
   let pool: CharacterInfo[] = [];
 
-  for (const type of ["ANIME", "MANGA"] as const) {
-    const data = await anilistGraphql<{
-      Page?: { media?: AniListMedia[] };
-    }>(ANILIST_CHARACTER_QUERY, {
-      search,
-      perPage: 8,
-      type,
-    });
+  const collectByTier = async (tier: number): Promise<CharacterInfo[]> => {
+    let collected: CharacterInfo[] = [];
 
-    pool = mergeCharacterLists(
-      pool,
-      collectAniListCharacters(
-        data?.Page?.media ?? [],
-        topic,
+    for (const type of ["ANIME", "MANGA"] as const) {
+      const data = await anilistGraphql<{
+        Page?: { media?: AniListMedia[] };
+      }>(ANILIST_CHARACTER_QUERY, {
         search,
-        limit
-      )
-    );
+        perPage: 8,
+        type,
+      });
 
-    if (pool.length >= limit) {
-      break;
+      collected = mergeCharacterLists(
+        collected,
+        collectAniListCharacters(
+          data?.Page?.media ?? [],
+          topic,
+          search,
+          limit,
+          tier
+        )
+      );
+
+      if (collected.length >= limit) {
+        break;
+      }
     }
+
+    return collected;
+  };
+
+  // Prefer titles that actually name the franchise.  Only when none exists do
+  // we accept the topic appearing inside a longer title, so a movie subtitle
+  // ending in "Marvel" cannot drag an unrelated cast into a Marvel roster.
+  pool = await collectByTier(0);
+
+  if (!pool.length) {
+    pool = await collectByTier(1);
   }
 
   writeCache(anilistCache, cacheKey, pool);
