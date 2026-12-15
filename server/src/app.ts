@@ -66,6 +66,7 @@ app.get("/", (_req: Request, res: Response) => {
     health: "/api/health",
     endpoints: [
       "GET /api/health",
+      "GET /api/image?url=...",
       "POST /api/discover-characters",
       "POST /api/get-character-image",
       "POST /api/simulate-battle",

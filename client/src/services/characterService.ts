@@ -22,6 +22,33 @@ const API_BASE = resolveApiBase();
 
 const PLACEHOLDER_IMAGE = "/placeholder-character.svg";
 
+// Wiki image hosts that reject browser hotlink requests; these are streamed
+// through the API's image proxy instead.
+const PROXYABLE_IMAGE_HOSTS = new Set(["static.wikia.nocookie.net"]);
+
+export function resolveDisplayImageUrl(imageUrl: string | undefined): string {
+  const url = imageUrl?.trim() ?? "";
+
+  if (!url) {
+    return PLACEHOLDER_IMAGE;
+  }
+
+  try {
+    const parsed = new URL(url);
+
+    if (
+      parsed.protocol === "https:" &&
+      PROXYABLE_IMAGE_HOSTS.has(parsed.hostname.toLowerCase())
+    ) {
+      return `${API_BASE}/image?url=${encodeURIComponent(url)}`;
+    }
+  } catch {
+    // Relative URLs and data URIs are used as-is.
+  }
+
+  return url;
+}
+
 interface ApiCharacter {
   id?: string | number;
   pageid?: string | number;
@@ -117,7 +144,7 @@ function normalizeCharacter(
   return {
     id,
     name,
-    imageUrl: raw.imageUrl || raw.thumbnail?.source || PLACEHOLDER_IMAGE,
+    imageUrl: resolveDisplayImageUrl(raw.imageUrl || raw.thumbnail?.source),
     universe: raw.universe || topic,
     extract: raw.extract,
   };

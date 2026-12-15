@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { resolveDisplayImageUrl } from "../services/characterService";
 
 export interface Character {
   id: string;
@@ -217,22 +218,42 @@ export const useGameStore = create<GameState>()(
     }),
     {
       name: "character-clash-arena-state",
-      version: 3,
-      migrate: (persisted) => {
+      version: 4,
+      migrate: (persisted, version) => {
         const state = (persisted ?? {}) as Partial<GameState>;
 
-        // Clear rosters created by the previous store version. A new game
-        // always performs a fresh discovery instead of restoring old cards.
+        if (version < 3) {
+          // Clear rosters created by the previous store version. A new game
+          // always performs a fresh discovery instead of restoring old cards.
+          return {
+            ...state,
+            gameId: "",
+            characters: [],
+            revealed: [],
+            revealIndex: 0,
+            teams: emptyTeams(),
+            battleResult: emptyBattleResult(),
+            status: "selecting",
+            discoveryNotice: "",
+          } as GameState;
+        }
+
+        // v4: route images saved before the proxy existed through the API so
+        // hotlink-protected wiki artwork loads in an in-progress game.
+        const withDisplayImage = (character: Character): Character => ({
+          ...character,
+          imageUrl: resolveDisplayImageUrl(character.imageUrl),
+        });
+        const teams = state.teams ?? emptyTeams();
+
         return {
           ...state,
-          gameId: "",
-          characters: [],
-          revealed: [],
-          revealIndex: 0,
-          teams: emptyTeams(),
-          battleResult: emptyBattleResult(),
-          status: "selecting",
-          discoveryNotice: "",
+          characters: (state.characters ?? []).map(withDisplayImage),
+          teams: {
+            team1: (teams.team1 ?? []).map(withDisplayImage),
+            team2: (teams.team2 ?? []).map(withDisplayImage),
+            unassigned: (teams.unassigned ?? []).map(withDisplayImage),
+          },
         } as GameState;
       },
     }
