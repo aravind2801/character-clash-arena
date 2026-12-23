@@ -1,5 +1,6 @@
 import express, { type Request, type Response } from "express";
 import { discover } from "./services/characterDiscovery";
+import { runEngineChecks } from "./services/characterEngineTests";
 import { getImage } from "./services/imageService";
 import { simulateBattle } from "./services/battleService";
 
@@ -111,6 +112,30 @@ router.get("/image", async (req: Request, res: Response) => {
   } catch (error: unknown) {
     console.error("Image proxy error:", error);
     res.status(502).json({ error: "Failed to fetch image" });
+  }
+});
+
+// Balance engine self-checks used by the Testing tab. These run in-process and
+// only return pass/fail summaries; internal tiers are never exposed.
+router.post("/testing/engine", (_req: Request, res: Response) => {
+  try {
+    const checks = runEngineChecks();
+    res.set({
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      Pragma: "no-cache",
+      Expires: "0",
+    });
+    res.json({
+      checks,
+      passed: checks.every((entry) => entry.passed),
+      ranAt: new Date().toISOString(),
+    });
+  } catch (error: unknown) {
+    console.error("Engine check error:", error);
+    res.status(500).json({
+      error:
+        error instanceof Error ? error.message : "Failed to run engine checks",
+    });
   }
 });
 

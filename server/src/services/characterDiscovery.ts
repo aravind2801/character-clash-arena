@@ -1,5 +1,11 @@
 import dotenv from "dotenv";
 import { randomInt } from "node:crypto";
+import {
+  classifyCharacters,
+  selectBalancedRoster,
+  type BalancedCandidate,
+  type StrengthTier,
+} from "./characterBalance";
 
 dotenv.config();
 
@@ -72,13 +78,12 @@ function writeCache<T>(
   cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
 }
 
-interface CharacterInfo {
+interface CharacterInfo extends BalancedCandidate {
   id: string;
   name: string;
   universe: string;
   extract: string;
   imageUrl: string;
-  sourcePopularity?: number;
 }
 
 interface SearchResult {
@@ -121,6 +126,7 @@ interface AniListCharacter {
     userPreferred?: string;
   };
   image?: { large?: string };
+  description?: string | null;
 }
 
 interface AniListCharacterEdge {
@@ -296,7 +302,26 @@ const TOPIC_CONFIGS: TopicConfig[] = [
     sourceTitle: "Teen Titans",
     aliases: ["Teen Titans Go!", "Teen Titans"],
   },
-  { canonical: "Dragon Ball", sourceTitle: "Dragon Ball", aliases: [] },
+  {
+    canonical: "Dragon Ball",
+    sourceTitle: "Dragon Ball",
+    aliases: ["Dragon Ball Z", "Dragon Ball Super", "Dragon Ball GT", "DBZ", "DBS"],
+  },
+  {
+    canonical: "Naruto",
+    sourceTitle: "Naruto",
+    aliases: ["Naruto Shippuden", "Naruto: Shippuden", "Naruto Shippūden"],
+  },
+  {
+    canonical: "Demon Slayer",
+    sourceTitle: "Demon Slayer: Kimetsu no Yaiba",
+    aliases: [
+      "Demon Slayer: Kimetsu no Yaiba",
+      "Kimetsu no Yaiba",
+      "Kimetsu no Yaiba: Demon Slayer",
+    ],
+  },
+  { canonical: "Black Clover", sourceTitle: "Black Clover", aliases: [] },
 ];
 
 const TOPIC_LOOKUP = new Map<string, TopicConfig>();
@@ -692,14 +717,40 @@ function namesReferToSameCharacter(left: string, right: string): boolean {
 
   // Sources frequently shorten a character to a single given name while a
   // community wiki uses the full article title (Tom / Tom Cat, Jerry /
-  // Jerry Mouse).  Treat an exact first-name match as the same character, but
-  // only for simple two-word bare names – possessives such as "Oggy's grandmother"
-  // are distinct relatives, not aliases.
+  // Jerry Mouse). Only merge those when the longer title is the single name
+  // followed by an obvious species/descriptor word. Otherwise distinct
+  // characters such as "Goku" and "Goku Black" would collide.
+  const singleNameSuffixes = new Set([
+    "cat",
+    "mouse",
+    "pig",
+    "dog",
+    "duck",
+    "rabbit",
+    "bunny",
+    "bird",
+    "robot",
+    "alien",
+    "monkey",
+    "turtle",
+    "hedgehog",
+    "kid",
+    "boy",
+    "girl",
+    "man",
+    "woman",
+  ]);
+
   if (leftTokens.length === 1 || rightTokens.length === 1) {
     const single = leftTokens.length === 1 ? leftTokens[0] : rightTokens[0];
     const longer = leftTokens.length === 1 ? rightTokens : leftTokens;
 
-    return longer.length === 2 && single.length >= 3 && longer[0] === single;
+    return (
+      longer.length === 2 &&
+      single.length >= 3 &&
+      longer[0] === single &&
+      singleNameSuffixes.has(longer[1])
+    );
   }
 
   const leftLast = leftTokens[leftTokens.length - 1];
@@ -731,18 +782,6 @@ function characterNameKey(value: string): string {
 }
 
 // --- Ranking helpers --------------------------------------------------------
-
-function pickRandomUnique<T>(array: T[], count: number): T[] {
-  const copy = [...array];
-  const result: T[] = [];
-
-  for (let i = 0; i < count && copy.length > 0; i += 1) {
-    const idx = randomInt(0, copy.length);
-    result.push(copy.splice(idx, 1)[0]);
-  }
-
-  return result;
-}
 
 function shuffle<T>(array: T[]): T[] {
   const copy = [...array];
@@ -820,8 +859,6 @@ interface PokemonSpeciesResponse {
   names?: Array<{ name?: string; language?: { name?: string } }>;
 }
 
-type PokemonTier = "average" | "strong" | "exceptional";
-
 interface PokemonLeaf {
   name: string;
   id: number;
@@ -838,14 +875,38 @@ interface PokemonCandidate {
   baseStatTotal: number;
   isLegendary: boolean;
   isMythical: boolean;
-  tier: PokemonTier;
+  tier: StrengthTier;
 }
 
-const POKEAPI_POOL_MULTIPLIER = 4;
-const POKEAPI_MIN_POOL = 24;
-const POKEAPI_MAX_POOL = 64;
-const POKEAPI_CHAIN_CONCURRENCY = 8;
-const POKEAPI_ENRICH_CONCURRENCY = 6;
+// A large pool is sampled each game so every Pokémon strength band has enough
+// verified candidates. Final evolutions at ~160 chains enrich in a few
+// seconds, and repeat games reuse cached PokéAPI records.
+const POKEAPI_POOL_MULTIPLIER = 6;
+const POKEAPI_MIN_POOL = 100;
+const POKEAPI_MAX_POOL = 180;
+const POKEAPI_CHAIN_CONCURRENCY = 12;
+const POKEAPI_ENRICH_CONCURRENCY = 12;
+
+/**
+ * Pokémon-only roster mix, mapped onto the shared internal tiers:
+ * average = basic, strong = medium evolved, very_strong = strong,
+ * rare_elite = rare/epic, legendary = legendary/mythical.
+ *
+ * For 10 characters this targets 0-1 basic, 2 medium, 3 strong, 2 rare/epic
+ * and 2-3 legendary/mythical.
+ */
+const POKEMON_TIER_WEIGHTS: Record<StrengthTier, number> = {
+  average: 0.05,
+  strong: 0.2,
+  very_strong: 0.3,
+  rare_elite: 0.2,
+  legendary: 0.25,
+};
+
+// Weak basic picks are capped at one per game regardless of roster size.
+const POKEMON_TIER_CAPS: Partial<Record<StrengthTier, number>> = {
+  average: 1,
+};
 
 /**
  * Typed views over the shared unknown cache. PokéAPI species, chains, and
@@ -1057,11 +1118,15 @@ async function buildPokemonCandidate(
   const isLegendary = species.is_legendary === true;
   const isMythical = species.is_mythical === true;
 
-  let tier: PokemonTier;
+  let tier: StrengthTier;
 
-  if (isLegendary || isMythical || baseStatTotal >= 540) {
-    tier = "exceptional";
-  } else if (baseStatTotal >= 460) {
+  if (isLegendary || isMythical) {
+    tier = "legendary";
+  } else if (baseStatTotal >= 540) {
+    tier = "rare_elite";
+  } else if (baseStatTotal >= 480) {
+    tier = "very_strong";
+  } else if (baseStatTotal >= 430) {
     tier = "strong";
   } else {
     tier = "average";
@@ -1081,82 +1146,26 @@ async function buildPokemonCandidate(
   };
 }
 
-/**
- * Picks candidates while preferring unused primary types and generations.
- * The input is already shuffled, and the result is shuffled again, so tier
- * grouping never leaks into the reveal order.
- */
-function pickPokemonWithDiversity(
-  candidates: PokemonCandidate[],
-  count: number,
-  usedTypes: Set<string>,
-  usedGenerations: Set<string>
-): PokemonCandidate[] {
-  if (count <= 0) {
-    return [];
-  }
-
-  const remaining = shuffle(candidates);
-  const picked: PokemonCandidate[] = [];
-
-  const take = (accept: (candidate: PokemonCandidate) => boolean) => {
-    let index = 0;
-
-    while (index < remaining.length && picked.length < count) {
-      const candidate = remaining[index];
-
-      if (!accept(candidate)) {
-        index += 1;
-        continue;
-      }
-
-      picked.push(candidate);
-      remaining.splice(index, 1);
-
-      const primaryType = candidate.types[0];
-
-      if (primaryType) {
-        usedTypes.add(primaryType);
-      }
-
-      usedGenerations.add(candidate.generation);
-    }
-  };
-
-  // First pass: a new primary type and a new generation.
-  take((candidate) => {
-    const primaryType = candidate.types[0];
-    return (
-      !primaryType ||
-      (!usedTypes.has(primaryType) &&
-        !usedGenerations.has(candidate.generation))
-    );
-  });
-
-  // Second pass: at least a new primary type.
-  take((candidate) => {
-    const primaryType = candidate.types[0];
-    return !primaryType || !usedTypes.has(primaryType);
-  });
-
-  // Final pass: accept whatever is left.
-  take(() => true);
-
-  return shuffle(picked);
+export interface PokemonDiscoveryDetails {
+  characters: CharacterInfo[];
+  /** Internal selection details used only by tests and diagnostics. */
+  selected: BalancedCandidate[];
+  poolSize: number;
 }
 
 /**
  * Pokémon discovery exclusively through PokéAPI.
  *
  * Evolution chains are inspected so only final evolutions are considered, and
- * at most one Pokémon per evolutionary family is ever returned. Legendary and
- * mythical Pokémon are capped to a small share of the roster, while average,
- * strong, and exceptional Pokémon are mixed together.
+ * at most one Pokémon per evolutionary family is ever returned. The candidate
+ * pool is sampled large enough that every strength band has verified options,
+ * then selected with a Pokémon-specific mix that favours strong, rare and
+ * fully evolved Pokémon while allowing multiple legendary/mythical picks.
  */
-export async function discoverFromPokemon(
+export async function discoverFromPokemonDetailed(
   sourceTopic: string,
   requested: number
-): Promise<CharacterInfo[]> {
+): Promise<PokemonDiscoveryDetails> {
   const requestedClamped = Math.max(
     1,
     Math.min(Math.trunc(requested) || 10, 30)
@@ -1253,122 +1262,30 @@ export async function discoverFromPokemon(
     throw new Error("PokéAPI returned no usable Pokémon right now.");
   }
 
-  const usedTypes = new Set<string>();
-  const usedGenerations = new Set<string>();
-  const selected: PokemonCandidate[] = [];
-  const selectedFamilies = new Set<string>();
+  // Pokémon uses the shared weighted sampler with a stronger tier mix:
+  // evolution-family uniqueness, type/generation variety, recency penalties
+  // and the final shuffle are all preserved.
+  const balancedPool: CharacterInfo[] = candidates.map((candidate) => ({
+    id: `pokemon-${candidate.speciesName}`,
+    name: candidate.displayName,
+    universe: sourceTopic,
+    extract: "",
+    imageUrl: candidate.artworkUrl,
+    sourcePopularity: candidate.baseStatTotal,
+    fixedTier: candidate.tier,
+    groupKey: candidate.familyKey,
+    traits: [
+      ...(candidate.types[0] ? [`type:${candidate.types[0]}`] : []),
+      `generation:${candidate.generation}`,
+    ],
+  }));
 
-  const remember = (picks: PokemonCandidate[]) => {
-    for (const candidate of picks) {
-      selected.push(candidate);
-      selectedFamilies.add(candidate.familyKey);
-    }
-  };
-
-  // Legendary and mythical Pokémon stay a small, capped share of the roster
-  // and only appear occasionally rather than in every single game.
-  const legendaryPool = candidates.filter(
-    (candidate) => candidate.isLegendary || candidate.isMythical
-  );
-  const desiredLegendary = Math.max(1, Math.round(requestedClamped * 0.15));
-  const legendaryCap = Math.min(
-    3,
-    legendaryPool.length,
-    Math.floor(requestedClamped / 3)
-  );
-  const legendaryTarget =
-    legendaryCap > 0
-      ? randomInt(0, Math.min(legendaryCap, desiredLegendary) + 1)
-      : 0;
-
-  remember(
-    pickPokemonWithDiversity(
-      legendaryPool,
-      legendaryTarget,
-      usedTypes,
-      usedGenerations
-    )
-  );
-
-  const regularPool = candidates.filter(
-    (candidate) =>
-      !candidate.isLegendary &&
-      !candidate.isMythical &&
-      !selectedFamilies.has(candidate.familyKey)
-  );
-
-  const remainingCount = requestedClamped - selected.length;
-  let averageTarget = Math.round(remainingCount * 0.45);
-  let strongTarget = Math.round(remainingCount * 0.35);
-  let exceptionalTarget =
-    remainingCount - averageTarget - strongTarget;
-
-  // Guarantee at least one average and one strong Pokémon when the roster is
-  // large enough and the data allows it.
-  if (remainingCount >= 3) {
-    averageTarget = Math.max(1, averageTarget);
-    strongTarget = Math.max(1, strongTarget);
-    exceptionalTarget = Math.max(
-      0,
-      remainingCount - averageTarget - strongTarget
-    );
-  }
-
-  const averagePool = regularPool.filter(
-    (candidate) => candidate.tier === "average"
-  );
-  const strongPool = regularPool.filter(
-    (candidate) => candidate.tier === "strong"
-  );
-  const exceptionalPool = regularPool.filter(
-    (candidate) => candidate.tier === "exceptional"
-  );
-
-  remember(
-    pickPokemonWithDiversity(
-      averagePool,
-      averageTarget,
-      usedTypes,
-      usedGenerations
-    )
-  );
-  remember(
-    pickPokemonWithDiversity(
-      strongPool,
-      strongTarget,
-      usedTypes,
-      usedGenerations
-    )
-  );
-  remember(
-    pickPokemonWithDiversity(
-      exceptionalPool,
-      exceptionalTarget,
-      usedTypes,
-      usedGenerations
-    )
-  );
-
-  // Fill any shortfall from the remaining pool so the requested count is met
-  // whenever enough valid Pokémon were discovered. Legendary and mythical
-  // Pokémon are excluded here so they can never exceed the small capped share.
-  if (selected.length < requestedClamped) {
-    const leftovers = candidates.filter(
-      (candidate) =>
-        !candidate.isLegendary &&
-        !candidate.isMythical &&
-        !selectedFamilies.has(candidate.familyKey)
-    );
-
-    remember(
-      pickPokemonWithDiversity(
-        leftovers,
-        requestedClamped - selected.length,
-        usedTypes,
-        usedGenerations
-      )
-    );
-  }
+  const selected = selectBalancedRoster(balancedPool, requestedClamped, {
+    universeKey: `pokemon:${normalizeTopic(sourceTopic)}`,
+    preferNewTraits: true,
+    tierWeights: POKEMON_TIER_WEIGHTS,
+    tierCaps: POKEMON_TIER_CAPS,
+  });
 
   if (selected.length < requestedClamped) {
     console.warn(
@@ -1377,16 +1294,22 @@ export async function discoverFromPokemon(
     );
   }
 
-  // Selection order is randomised separately from the client's reveal order.
-  return shuffle(selected)
-    .slice(0, requestedClamped)
-    .map((candidate) => ({
-      id: `pokemon-${candidate.speciesName}`,
-      name: candidate.displayName,
-      universe: sourceTopic,
-      extract: "",
-      imageUrl: candidate.artworkUrl,
-    }));
+  return {
+    characters: toPublicRoster(selected),
+    selected,
+    poolSize: candidates.length,
+  };
+}
+
+export async function discoverFromPokemon(
+  sourceTopic: string,
+  requested: number
+): Promise<CharacterInfo[]> {
+  const { characters } = await discoverFromPokemonDetailed(
+    sourceTopic,
+    requested
+  );
+  return characters;
 }
 
 /* -----------------------------------------------------------------------
@@ -1422,6 +1345,7 @@ const ANILIST_CHARACTER_QUERY = `
               image {
                 large
               }
+              description(asHtml: false)
             }
           }
         }
@@ -1590,7 +1514,12 @@ function collectAniListCharacters(
         universe,
         extract: "",
         imageUrl,
-        sourcePopularity: node.favourites ?? media.popularity ?? 0,
+        sourcePopularity:
+          node.favourites && node.favourites > 0
+            ? node.favourites
+            : (media.popularity ?? 0) / 100,
+        classificationText: `${edge.role ?? ""} ${node.description ?? ""}`,
+        sourceRole: edge.role ?? undefined,
       });
 
       if (characters.length >= limit) {
@@ -2036,6 +1965,7 @@ export async function discoverFromWikipedia(
         imageUrl,
         sourcePopularity:
           (trusted ? 100000 : 0) + Math.min(page.length ?? 0, 50000),
+        classificationText: page.extract?.trim() ?? "",
       });
     }
   }
@@ -2120,7 +2050,7 @@ async function findFandomCharacterCategories(
 /** Fandom community-wiki fallback.  Queries category members and Mostlinked
  * rankings, validates pages through categories, page length, title, and
  * images, then ranks by linkValue * 10000 + pageLength. */
-async function discoverFromFandom(
+export async function discoverFromFandom(
   topic: string,
   requested: number
 ): Promise<CharacterInfo[]> {
@@ -2197,11 +2127,14 @@ async function discoverFromFandom(
     .filter(([key]) => !primary.has(key) && isFandomTitleCandidate(key))
     .map(([key, value]) => ({ title: key, linkValue: value }));
 
+  // Combine category members with the wiki's Mostlinked ranking and sort by
+  // prominence. Community wikis can have thousands of category members, so
+  // paging the category alone can omit major characters whose titles sort late
+  // alphabetically; the merged ranking keeps them in the sample.
   const sampleLimit = Math.min(320, Math.max(120, requested * 8));
-  const ordered = [
-    ...categoryCandidates,
-    ...linkedOnlyCandidates,
-  ].slice(0, sampleLimit);
+  const ordered = [...categoryCandidates, ...linkedOnlyCandidates]
+    .sort((left, right) => right.linkValue - left.linkValue)
+    .slice(0, sampleLimit);
 
   const popularity = new Map(
     ordered.map((entry) => [normalizeTitle(entry.title), entry.linkValue])
@@ -2245,6 +2178,20 @@ async function discoverFromFandom(
         continue;
       }
 
+      // Pages found only through Mostlinked are not trusted automatically:
+      // they must also carry a character-like category (Vegeta does, "Earth"
+      // and "Saiyan" do not).
+      const fromCharacterCategory = primary.has(normalizeTitle(title));
+      const hasCharacterCategory = categories.some((category) =>
+        /\b(characters?|protagonists?|antagonists?|heroes|villains?|rangers?)\b/i.test(
+          category.replace(/^category:/i, "")
+        )
+      );
+
+      if (!fromCharacterCategory && !hasCharacterCategory) {
+        continue;
+      }
+
       // For Power Rangers, also reject Japanese Super Sentai pages that lack
       // a Power Rangers categorisation.
       const hasSentaiCategory = categories.some((category) =>
@@ -2279,6 +2226,7 @@ async function discoverFromFandom(
         imageUrl,
         sourcePopularity:
           linkValue * 10000 + Math.min(page.length ?? 0, 100000),
+        classificationText: categories.join(" | "),
       });
     }
   }
@@ -2316,6 +2264,45 @@ function isUsableFandomImage(page: FandomPage): string {
   }
 
   return source;
+}
+
+function pruneToProminent(
+  pool: CharacterInfo[],
+  requested: number
+): CharacterInfo[] {
+  if (pool.length <= requested) {
+    return pool;
+  }
+
+  const maxPopularity = Math.max(
+    ...pool.map((character) => character.sourcePopularity ?? 0)
+  );
+
+  if (maxPopularity <= 0) {
+    return pool;
+  }
+
+  // Keep a rich pool (about 1.5x the requested roster) made up of the most
+  // recognisable characters, so the average tier is filled with notable cast
+  // members instead of obscure one-off background characters.
+  const keepCount = Math.min(
+    pool.length,
+    Math.max(requested + 10, Math.ceil(requested * 1.4))
+  );
+  const ranked = [...pool].sort(
+    (left, right) =>
+      (right.sourcePopularity ?? 0) - (left.sourcePopularity ?? 0)
+  );
+  const threshold = maxPopularity * 0.002;
+  const aboveThreshold = ranked.filter(
+    (character) => (character.sourcePopularity ?? 0) >= threshold
+  );
+
+  if (aboveThreshold.length >= requested) {
+    return aboveThreshold.slice(0, keepCount);
+  }
+
+  return ranked.slice(0, Math.max(keepCount, requested));
 }
 
 /* -----------------------------------------------------------------------
@@ -2408,16 +2395,14 @@ export async function discover(
   //    fallback here: filling a Tom and Jerry or Shinchan roster with Pikachu
   //    relatives is a wrong answer, and a shortfall is reported to the client
   //    instead of silently swapping universes.
-  const roster = pickRoster(pool, requested);
+  const prominentPool = pruneToProminent(pool, requested);
+  const classified = classifyCharacters(universe, prominentPool);
+  const roster = selectBalancedRoster(classified, requested, {
+    universeKey: normalizeTopic(universe),
+  });
 
   // Remove the internal ranking hint before returning to the client.
-  return roster.map((character) => ({
-    id: character.id,
-    name: character.name,
-    universe: character.universe,
-    extract: character.extract,
-    imageUrl: character.imageUrl,
-  }));
+  return toPublicRoster(roster);
 }
 
 function addCharactersToPool(
@@ -2451,6 +2436,19 @@ function addCharactersToPool(
 
       if (!existing.extract && character.extract) {
         existing.extract = character.extract;
+      }
+
+      if (character.classificationText) {
+        existing.classificationText = existing.classificationText
+          ? `${existing.classificationText} | ${character.classificationText}`
+          : character.classificationText;
+      }
+
+      if (
+        (character.sourceRole ?? "").toUpperCase() === "MAIN" ||
+        !existing.sourceRole
+      ) {
+        existing.sourceRole = character.sourceRole ?? existing.sourceRole;
       }
 
       continue;
@@ -2489,52 +2487,6 @@ function withDeadline<T>(
       throw new Error(`Timed out after ${deadlineMs}ms (${label})`);
     }
   );
-}
-
-function pickRoster(pool: CharacterInfo[], count: number): CharacterInfo[] {
-  if (pool.length <= count) {
-    return shuffle(pool);
-  }
-
-  const maxPopularity = Math.max(
-    ...pool.map((character) => character.sourcePopularity ?? 0)
-  );
-
-  let candidates = pool;
-
-  if (maxPopularity > 0) {
-    const threshold = Math.max(1, maxPopularity * 0.01);
-    const notable = pool.filter(
-      (character) => (character.sourcePopularity ?? 0) >= threshold
-    );
-
-    if (notable.length >= count) {
-      candidates = notable;
-    }
-  }
-
-  if (candidates.length <= count) {
-    return shuffle(candidates);
-  }
-
-  // Anchor the two most recognisable characters and randomise the rest.
-  // This keeps a Tom-and-Jerry roster from accidentally omitting Tom or Jerry
-  // while still producing a fresh line-up on every game.
-  const anchorCount = Math.min(2, count);
-  const ranked = [...candidates].sort(
-    (left, right) =>
-      (right.sourcePopularity ?? 0) - (left.sourcePopularity ?? 0)
-  );
-  const anchors = ranked.slice(0, anchorCount);
-  const anchorIds = new Set(anchors.map((character) => character.id));
-  const rest = candidates.filter(
-    (character) => !anchorIds.has(character.id)
-  );
-
-  return shuffle([
-    ...anchors,
-    ...pickRandomUnique(rest, count - anchors.length),
-  ]);
 }
 
 /* -----------------------------------------------------------------------
