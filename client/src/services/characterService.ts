@@ -1,4 +1,9 @@
 import type { Character } from "../types";
+import {
+  buildClientHistoryPayload,
+  markClientGameCompleted,
+  rememberClientGame,
+} from "./rotationHistory";
 
 /**
  * In development Vite proxies /api to the local Express server, so relative
@@ -63,12 +68,24 @@ interface ApiCharacter {
 interface ApiMeta {
   requested?: number;
   returned?: number;
+  universe?: string;
+  universeKey?: string;
+  historyId?: string;
+  generatedAt?: string;
 }
 
 export interface CharacterDiscoveryResult {
   characters: Character[];
   requested: number;
   returned: number;
+  universe?: string;
+  universeKey?: string;
+  historyId?: string;
+}
+
+export interface CharacterDiscoverOptions {
+  appearancePreference?: string;
+  searchTitle?: string;
 }
 
 export interface BattleCharacter {
@@ -200,7 +217,8 @@ function dedupeCharacters(characters: Character[]): Character[] {
  */
 export async function fetchCharacters(
   topic: string,
-  characterCount: number
+  characterCount: number,
+  options: CharacterDiscoverOptions = {}
 ): Promise<CharacterDiscoveryResult> {
   const data = await requestJson<{
     characters?: ApiCharacter[];
@@ -210,7 +228,13 @@ export async function fetchCharacters(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ topic, characterCount }),
+      body: JSON.stringify({
+        topic,
+        characterCount,
+        appearancePreference: options.appearancePreference,
+        searchTitle: options.searchTitle,
+        clientHistory: buildClientHistoryPayload(),
+      }),
     },
     60000
   );
@@ -228,12 +252,78 @@ export async function fetchCharacters(
     Number.isFinite(data.meta.requested)
       ? data.meta.requested
       : characterCount;
+  const meta = data.meta;
+
+  if (
+    meta &&
+    typeof meta.universeKey === "string" &&
+    typeof meta.historyId === "string"
+  ) {
+    rememberClientGame({
+      universeKey: meta.universeKey,
+      universe: typeof meta.universe === "string" ? meta.universe : topic,
+      historyId: meta.historyId,
+      characterIds: characters.map((character) => character.id),
+      generatedAt:
+        typeof meta.generatedAt === "string"
+          ? meta.generatedAt
+          : new Date().toISOString(),
+    });
+  }
 
   return {
     characters,
     requested,
     returned: characters.length,
+    universe: typeof meta?.universe === "string" ? meta.universe : undefined,
+    universeKey:
+      typeof meta?.universeKey === "string" ? meta.universeKey : undefined,
+    historyId: typeof meta?.historyId === "string" ? meta.historyId : undefined,
   };
+}
+
+/**
+ * Records a completed battle in both the browser history mirror and the API
+ * server so the next game in the same universe rotates away from this roster.
+ * Completion history is non-visual and must never break the battle result UI,
+ * so server sync errors are logged and ignored.
+ */
+export async function recordCompletedBattle(params: {
+  characters: Array<{ id: string; universe?: string }>;
+  gameId?: string;
+  topic?: string;
+}): Promise<void> {
+  const completed = markClientGameCompleted({
+    characterIds: params.characters.map((character) => character.id),
+    gameId: params.gameId,
+    topic: params.topic,
+    universe: params.characters[0]?.universe,
+  });
+
+  if (!completed) return;
+
+  try {
+    await requestJson<{ recorded?: boolean }>(
+      "/record-completed-game",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          universe: completed.universe,
+          topic: completed.universe,
+          lineupId: completed.lineupId,
+          gameId: completed.gameId,
+          characterIds: completed.characterIds,
+        }),
+      },
+      15000
+    );
+  } catch (error) {
+    console.warn(
+      "Completed game history could not be synced with the server:",
+      error
+    );
+  }
 }
 
 /**

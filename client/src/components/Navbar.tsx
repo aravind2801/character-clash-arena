@@ -2,25 +2,28 @@ import { Link, useNavigate } from "react-router-dom";
 import { useGame } from "../store";
 
 export const Navbar = () => {
-  const { characters, teams, status, newGame } = useGame();
+  const { characters, teams, auction, status, newGame } = useGame();
   const navigate = useNavigate();
 
-  const hasLineup = characters.length > 0;
-  const canBattle = teams.team1.length > 0 && teams.team2.length > 0;
+  const hasAuction = characters.length > 0 && auction.stage !== "setup";
+  const auctionInProgress = auction.stage === "bidding";
+  const canBattle =
+    !auctionInProgress &&
+    teams.team1.length > 0 &&
+    teams.team2.length > 0;
 
   const links = [
-    { to: "/", label: "Selection", visible: true, active: status === "selecting" },
     {
-      to: "/reveal",
-      label: "Reveal",
-      visible: hasLineup,
-      active: status === "revealing",
+      to: "/",
+      label: "Selection",
+      visible: true,
+      active: status === "selecting",
     },
     {
-      to: "/gallery",
-      label: "Gallery",
-      visible: hasLineup,
-      active: status === "gallery" || status === "teams",
+      to: "/auction",
+      label: "Auction",
+      visible: hasAuction,
+      active: status === "auction",
     },
     {
       to: "/battle",

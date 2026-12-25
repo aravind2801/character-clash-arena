@@ -1,5 +1,11 @@
 import express, { type Request, type Response } from "express";
-import { discover } from "./services/characterDiscovery";
+import { discoverWithMeta } from "./services/characterDiscovery";
+import { getGameHistory, recordCompletedGame } from "./services/rosterHistory";
+import {
+  APPEARANCE_OPTIONS,
+  normalizeAppearancePreference,
+} from "./services/appearanceOptions";
+import { understandTopic } from "./services/topicUnderstanding";
 import { runEngineChecks } from "./services/characterEngineTests";
 import { getImage } from "./services/imageService";
 import { simulateBattle } from "./services/battleService";
@@ -139,10 +145,60 @@ router.post("/testing/engine", (_req: Request, res: Response) => {
   }
 });
 
+// AI-assisted topic understanding. Identifies the universe, asks one
+// clarification question when ambiguous, explains the pick, and returns a few
+// verified preview images from the existing discovery sources.
+router.post("/understand-topic", async (req: Request, res: Response) => {
+  try {
+    const { topic, clarification } = req.body ?? {};
+
+    if (typeof topic !== "string" || topic.trim().length === 0) {
+      res.status(400).json({ error: "Topic is required" });
+      return;
+    }
+
+    const understanding = await understandTopic(topic, clarification);
+
+    res.set({
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      Pragma: "no-cache",
+      Expires: "0",
+    });
+
+    res.json({
+      ...understanding,
+      previews: understanding.previews.map((preview) => ({
+        ...preview,
+        imageUrl: toPublicImageUrl(req, preview.imageUrl),
+      })),
+      meta: {
+        topic: topic.trim(),
+        appearanceOptions: APPEARANCE_OPTIONS.map((option) => option.id),
+        generatedAt: new Date().toISOString(),
+      },
+    });
+  } catch (error: unknown) {
+    console.error("Topic understanding error:", error);
+    res.status(500).json({
+      error:
+        error instanceof Error
+          ? error.message
+          : "Failed to understand topic",
+    });
+  }
+});
+
 // Character discovery endpoint
 router.post("/discover-characters", async (req: Request, res: Response) => {
   try {
-    const { topic, characterCount } = req.body ?? {};
+    const {
+      topic,
+      characterCount,
+      appearancePreference,
+      searchTitle: rawSearchTitle,
+      gameId: rawGameId,
+      clientHistory,
+    } = req.body ?? {};
 
     if (typeof topic !== "string" || topic.trim().length === 0) {
       res.status(400).json({ error: "Topic is required" });
@@ -157,7 +213,21 @@ router.post("/discover-characters", async (req: Request, res: Response) => {
     }
 
     const safeCount = Math.min(Math.trunc(count), 30);
-    const characters = await discover(topic.trim(), safeCount);
+    const safeSearchTitle =
+      typeof rawSearchTitle === "string" && rawSearchTitle.trim().length > 0
+        ? rawSearchTitle.trim().slice(0, 200)
+        : undefined;
+    const safeGameId =
+      typeof rawGameId === "string" && rawGameId.trim().length > 0
+        ? rawGameId.trim().slice(0, 120)
+        : undefined;
+    const discovery = await discoverWithMeta(topic.trim(), safeCount, {
+      appearancePreference: normalizeAppearancePreference(appearancePreference),
+      searchTitle: safeSearchTitle,
+      gameId: safeGameId,
+      clientHistory,
+    });
+    const characters = discovery.characters;
 
     // Every discovery request must produce a fresh roster. Disable caching at
     // the HTTP layer so no browser, proxy, or CDN can replay an older lineup.
@@ -174,6 +244,11 @@ router.post("/discover-characters", async (req: Request, res: Response) => {
       })),
       meta: {
         topic: topic.trim(),
+        universe: discovery.meta.universe,
+        universeKey: discovery.meta.universeKey,
+        historyId: discovery.meta.historyId,
+        repeatedCharacterIds: discovery.meta.repeatedCharacterIds,
+        sourcesExpanded: discovery.meta.sourcesExpanded,
         requested: safeCount,
         returned: characters.length,
         generatedAt: new Date().toISOString(),
@@ -186,6 +261,98 @@ router.post("/discover-characters", async (req: Request, res: Response) => {
         error instanceof Error
           ? error.message
           : "Failed to discover characters",
+    });
+  }
+});
+
+// Persistent per-universe roster history, used by rotation checks and tests.
+router.get("/game-history", async (req: Request, res: Response) => {
+  try {
+    const universe =
+      typeof req.query.universe === "string" && req.query.universe.trim()
+        ? req.query.universe.trim()
+        : undefined;
+    const rawLimit = Number(req.query.limit);
+    const limit =
+      Number.isFinite(rawLimit) && rawLimit > 0
+        ? Math.min(Math.trunc(rawLimit), 200)
+        : undefined;
+    const history = await getGameHistory(universe, limit);
+
+    res.set({
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      Pragma: "no-cache",
+      Expires: "0",
+    });
+    res.json(history);
+  } catch (error: unknown) {
+    console.error("Game history read error:", error);
+    res.status(500).json({
+      error:
+        error instanceof Error ? error.message : "Failed to read game history",
+    });
+  }
+});
+
+// Marks a generated roster as a completed game. Called once a battle result is
+// recorded; idempotent for repeated completion notifications.
+router.post("/record-completed-game", async (req: Request, res: Response) => {
+  try {
+    const {
+      universe,
+      topic,
+      lineupId: rawLineupId,
+      gameId: rawGameId,
+      characterIds: rawCharacterIds,
+    } = req.body ?? {};
+    const lineupId =
+      typeof rawLineupId === "string" && rawLineupId.trim()
+        ? rawLineupId.trim().slice(0, 120)
+        : undefined;
+    const gameId =
+      typeof rawGameId === "string" && rawGameId.trim()
+        ? rawGameId.trim().slice(0, 120)
+        : undefined;
+    const characterIds = Array.isArray(rawCharacterIds)
+      ? rawCharacterIds
+          .filter((id): id is string => typeof id === "string")
+          .map((id) => id.trim())
+          .filter(Boolean)
+          .slice(0, 40)
+      : [];
+
+    if (!lineupId && characterIds.length === 0) {
+      res.status(400).json({
+        error: "lineupId or characterIds is required to record a completed game",
+      });
+      return;
+    }
+
+    const recorded = await recordCompletedGame({
+      universe:
+        typeof universe === "string" && universe.trim() ? universe.trim() : undefined,
+      topic:
+        typeof topic === "string" && topic.trim() ? topic.trim() : undefined,
+      lineupId,
+      gameId,
+      characterIds,
+    });
+
+    res.set({
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      Pragma: "no-cache",
+      Expires: "0",
+    });
+    res.json({
+      recorded: true,
+      universeKey: recorded.universeKey,
+      entry: recorded.entry,
+    });
+  } catch (error: unknown) {
+    console.error("Record completed game error:", error);
+    res.status(500).json({
+      error:
+        error instanceof Error ? error.message : "Failed to record completed game",
     });
   }
 });

@@ -1,3 +1,5 @@
+import type { AuctionState } from "../auction/auctionEngine";
+
 export interface TopicInput {
   topic: string;
   characterCount: number;
@@ -15,9 +17,9 @@ export interface GameState {
   gameId: string;
   topic: string;
   characterCount: number;
+  budgetPerPlayer: number;
   characters: Character[];
-  revealed: string[];
-  revealIndex: number;
+  auction: AuctionState;
   teams: {
     team1: Character[];
     team2: Character[];
@@ -28,7 +30,7 @@ export interface GameState {
     explanation: string;
     completed: boolean;
   };
-  status: "selecting" | "revealing" | "gallery" | "teams" | "battle" | "complete";
+  status: "selecting" | "auction" | "battle" | "complete";
 }
 
 export interface BattleComparison {

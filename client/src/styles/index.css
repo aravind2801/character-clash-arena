@@ -405,10 +405,15 @@ button {
 .reveal-stage {
   display: flex;
   justify-content: center;
+  align-items: stretch;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+  perspective: 1000px;
 }
 
 .reveal-card {
-  width: min(340px, 86vw);
+  position: relative;
+  width: min(320px, 86vw);
   background: linear-gradient(180deg, rgba(16, 26, 26, 0.95), rgba(8, 13, 13, 0.95));
   border: 1px solid var(--line);
   border-radius: 16px;
@@ -418,7 +423,101 @@ button {
     0 0 0 1px rgba(0, 240, 255, 0.05),
     0 24px 60px rgba(0, 0, 0, 0.55),
     0 0 38px rgba(0, 240, 255, 0.12);
-  animation: card-in 0.35s ease both;
+  animation: card-in 0.35s ease backwards;
+}
+
+/* The unrevealed card is the reveal control: the whole card, including its
+   image area, is clickable. */
+.reveal-card--mystery {
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  border-color: rgba(0, 240, 255, 0.5);
+  background:
+    radial-gradient(circle at 50% 32%, rgba(0, 240, 255, 0.16), transparent 58%),
+    radial-gradient(circle at 78% 86%, rgba(155, 92, 255, 0.22), transparent 62%),
+    linear-gradient(180deg, rgba(14, 24, 32, 0.96), rgba(10, 10, 22, 0.97));
+  box-shadow:
+    0 0 0 1px rgba(0, 240, 255, 0.1),
+    0 22px 55px rgba(0, 0, 0, 0.55),
+    0 0 26px rgba(0, 240, 255, 0.24),
+    0 0 46px rgba(155, 92, 255, 0.2);
+  transition:
+    transform 0.25s ease,
+    box-shadow 0.25s ease,
+    border-color 0.25s ease;
+}
+
+.reveal-card--mystery::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  box-shadow:
+    0 0 26px rgba(0, 240, 255, 0.42),
+    0 0 56px rgba(155, 92, 255, 0.32);
+  opacity: 0.4;
+  animation: holo-breathe 3.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.reveal-card--mystery:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 4px;
+}
+
+.reveal-card--mystery.is-revealing {
+  pointer-events: none;
+  cursor: default;
+  opacity: 0.72;
+  filter: saturate(0.8);
+}
+
+@media (hover: hover) {
+  .reveal-card--mystery:hover {
+    transform: translateY(-6px) scale(1.02);
+    border-color: rgba(0, 240, 255, 0.9);
+    box-shadow:
+      0 0 0 1px rgba(155, 92, 255, 0.22),
+      0 28px 60px rgba(0, 0, 0, 0.6),
+      0 0 34px rgba(0, 240, 255, 0.4),
+      0 0 64px rgba(155, 92, 255, 0.34);
+  }
+}
+
+.reveal-card--mystery:active {
+  transform: translateY(-2px) scale(0.99);
+}
+
+.reveal-card--revealed {
+  overflow: hidden;
+  border-color: rgba(0, 240, 255, 0.45);
+  box-shadow:
+    0 0 0 1px rgba(0, 240, 255, 0.08),
+    0 24px 60px rgba(0, 0, 0, 0.55),
+    0 0 34px rgba(0, 240, 255, 0.22),
+    0 0 58px rgba(155, 92, 255, 0.18);
+  animation:
+    holo-reveal 0.65s cubic-bezier(0.16, 0.84, 0.34, 1) backwards,
+    holo-flash 0.9s ease-out backwards;
+}
+
+.reveal-card--revealed::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    110deg,
+    transparent 30%,
+    rgba(0, 240, 255, 0.24) 44%,
+    rgba(255, 255, 255, 0.5) 50%,
+    rgba(155, 92, 255, 0.26) 56%,
+    transparent 70%
+  );
+  transform: translateX(-130%) skewX(-10deg);
+  animation: holo-reveal-sweep 0.8s ease-out backwards;
+  pointer-events: none;
+  z-index: 2;
 }
 
 .reveal-card__media {
@@ -437,6 +536,10 @@ button {
   display: block;
 }
 
+.reveal-card--revealed .reveal-card__media img {
+  animation: holo-image-in 0.65s cubic-bezier(0.16, 0.84, 0.34, 1) backwards;
+}
+
 .reveal-card__name {
   color: #ffffff;
   font-size: 1.15rem;
@@ -444,6 +547,7 @@ button {
 }
 
 .reveal-card__universe {
+  display: block;
   color: var(--cyan);
   font-size: 0.8rem;
   letter-spacing: 0.16em;
@@ -451,13 +555,17 @@ button {
   margin-top: 0.35rem;
 }
 
-.reveal-card--hidden .reveal-card__name {
+.reveal-card--hidden .reveal-card__name,
+.reveal-card__name--mystery {
   color: var(--muted);
 }
 
 .reveal-card__media--back {
-  display: grid;
-  place-items: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.65rem;
   background:
     repeating-linear-gradient(
       135deg,
@@ -466,15 +574,52 @@ button {
       transparent 12px,
       transparent 24px
     ),
+    radial-gradient(circle at 50% 42%, rgba(155, 92, 255, 0.18), transparent 62%),
     #0b1515;
+}
+
+.reveal-card__media--back::before {
+  content: "";
+  position: absolute;
+  inset: -60% -35%;
+  background: linear-gradient(
+    115deg,
+    transparent 36%,
+    rgba(0, 240, 255, 0.2) 45%,
+    rgba(255, 255, 255, 0.38) 50%,
+    rgba(155, 92, 255, 0.22) 55%,
+    transparent 64%
+  );
+  transform: translateX(-80%) rotate(6deg);
+  animation: holo-sweep 3.8s ease-in-out infinite;
+  pointer-events: none;
+  mix-blend-mode: screen;
+}
+
+.reveal-card__media--back > * {
+  position: relative;
+  z-index: 1;
 }
 
 .reveal-card__question {
   font-family: "Orbitron", sans-serif;
   font-size: 5rem;
+  line-height: 1;
   color: rgba(0, 240, 255, 0.45);
   text-shadow: 0 0 32px rgba(0, 240, 255, 0.4);
   animation: pulse-glow 2.4s ease-in-out infinite;
+}
+
+.reveal-card__tap {
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.68rem;
+  letter-spacing: 0.18em;
+  color: rgba(232, 246, 246, 0.85);
+  padding: 0.35rem 0.75rem;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 240, 255, 0.35);
+  background: rgba(0, 240, 255, 0.08);
+  box-shadow: 0 0 18px rgba(0, 240, 255, 0.16);
 }
 
 .reveal-thumbs {
@@ -804,6 +949,439 @@ button {
   min-width: 170px;
 }
 
+/* --------------------------------------------------------------- auction */
+
+.auction-setup {
+  max-width: 620px;
+  margin: 0 auto;
+}
+
+.auction-setup .arena-btn {
+  margin-top: 1.5rem;
+}
+
+.auction-setup__summary {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+.auction-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.35rem 0.7rem;
+  border: 1px solid rgba(0, 240, 255, 0.28);
+  border-radius: 999px;
+  background: rgba(0, 240, 255, 0.06);
+  color: var(--text);
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.58rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.auction-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(250px, 320px) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: stretch;
+}
+
+.auction-player {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-width: 0;
+  padding: 1.25rem;
+}
+
+.auction-player--one {
+  border-color: rgba(0, 240, 255, 0.35);
+}
+
+.auction-player--two {
+  border-color: rgba(155, 92, 255, 0.4);
+}
+
+.auction-player--one.is-active {
+  border-color: var(--cyan);
+  box-shadow:
+    0 0 0 1px rgba(0, 240, 255, 0.25),
+    0 18px 45px rgba(0, 0, 0, 0.45),
+    0 0 28px rgba(0, 240, 255, 0.16);
+}
+
+.auction-player--two.is-active {
+  border-color: var(--violet);
+  box-shadow:
+    0 0 0 1px rgba(155, 92, 255, 0.28),
+    0 18px 45px rgba(0, 0, 0, 0.45),
+    0 0 28px rgba(155, 92, 255, 0.2);
+}
+
+.auction-player__heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.auction-player__name {
+  color: var(--cyan);
+  font-size: 0.95rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.auction-player--two .auction-player__name {
+  color: #c49bff;
+}
+
+.auction-player__side {
+  margin-top: 0.25rem;
+  color: var(--muted);
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.58rem;
+  letter-spacing: 0.14em;
+}
+
+.auction-player__turn {
+  padding: 0.3rem 0.5rem;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  color: var(--muted);
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.55rem;
+  letter-spacing: 0.1em;
+  white-space: nowrap;
+}
+
+.auction-player__turn.is-active {
+  border-color: transparent;
+  background: var(--cyan);
+  color: #041010;
+  box-shadow: 0 0 18px rgba(0, 240, 255, 0.35);
+}
+
+.auction-player--two .auction-player__turn.is-active {
+  background: var(--violet);
+  color: #0b0416;
+  box-shadow: 0 0 18px rgba(155, 92, 255, 0.4);
+}
+
+.auction-stats {
+  display: grid;
+  gap: 0.55rem;
+  margin: 0;
+}
+
+.auction-stat {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.auction-stat dt {
+  color: var(--muted);
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.54rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.auction-stat dd {
+  margin: 0;
+  color: #ffffff;
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.auction-stat dd.is-used {
+  color: var(--danger);
+}
+
+.auction-actions {
+  display: grid;
+  gap: 0.55rem;
+  margin-top: auto;
+}
+
+.auction-bid-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.55rem;
+}
+
+.auction-bid-row .auction-action.arena-btn {
+  width: 100%;
+}
+
+.auction-player--two .auction-action--raise.arena-btn--ghost {
+  border-color: rgba(155, 92, 255, 0.45);
+  color: #c49bff;
+}
+
+.auction-player--two .auction-action--raise.arena-btn--ghost:hover:not(:disabled) {
+  box-shadow: 0 8px 22px rgba(155, 92, 255, 0.18);
+}
+
+.auction-action.arena-btn {
+  width: 100%;
+  padding: 0.72rem 0.8rem;
+  font-size: 0.68rem;
+}
+
+.auction-action-note {
+  min-height: 2.4em;
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.35;
+  text-align: center;
+}
+
+.auction-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 1.25rem;
+  text-align: center;
+}
+
+.auction-center__progress {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  width: 100%;
+  color: var(--muted);
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.58rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.auction-center__progress strong {
+  color: var(--cyan);
+  font-size: 0.8rem;
+  letter-spacing: 0.08em;
+}
+
+.auction-character__media {
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+  border: 1px solid rgba(0, 240, 255, 0.25);
+  border-radius: 12px;
+  background: #0b1515;
+  box-shadow:
+    0 0 0 1px rgba(0, 240, 255, 0.05),
+    0 0 30px rgba(0, 240, 255, 0.12),
+    0 0 46px rgba(155, 92, 255, 0.1);
+}
+
+.auction-character__media img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center top;
+}
+
+.auction-character__name {
+  color: #ffffff;
+  font-size: clamp(1rem, 1.7vw, 1.25rem);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.auction-center__bid {
+  display: grid;
+  gap: 0.18rem;
+  width: 100%;
+  padding: 0.7rem 0.65rem;
+  border: 1px solid rgba(0, 240, 255, 0.3);
+  border-radius: 10px;
+  background: linear-gradient(
+    180deg,
+    rgba(0, 240, 255, 0.09),
+    rgba(155, 92, 255, 0.06)
+  );
+}
+
+.auction-center__bid span {
+  color: var(--muted);
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.56rem;
+  letter-spacing: 0.14em;
+}
+
+.auction-center__bid strong {
+  color: #ffffff;
+  font-family: "Orbitron", sans-serif;
+  font-size: clamp(1.3rem, 2.4vw, 1.7rem);
+  font-weight: 900;
+  text-shadow: 0 0 18px rgba(0, 240, 255, 0.28);
+}
+
+.auction-center__bid small {
+  color: var(--muted);
+  font-size: 0.76rem;
+  letter-spacing: 0.04em;
+}
+
+.auction-center__status {
+  min-height: 3em;
+  color: var(--text);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.auction-log {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+}
+
+.auction-log__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.35rem 0.65rem;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 0.82rem;
+}
+
+.auction-log__item strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.auction-log__item span {
+  color: var(--muted);
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.52rem;
+  letter-spacing: 0.08em;
+}
+
+.auction-log__item--player1 {
+  border-color: rgba(0, 240, 255, 0.35);
+}
+
+.auction-log__item--player2 {
+  border-color: rgba(155, 92, 255, 0.4);
+}
+
+.auction-log__item--unsold {
+  border-color: rgba(255, 93, 115, 0.35);
+  opacity: 0.82;
+}
+
+.auction-summary {
+  display: grid;
+  gap: 1rem;
+}
+
+.auction-summary .team-panel__header {
+  margin-bottom: 0.85rem;
+}
+
+.auction-summary__price {
+  color: var(--muted);
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.56rem;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.auction-unsold {
+  border-color: rgba(255, 93, 115, 0.25);
+}
+
+.auction-unsold .arena-panel__title {
+  color: #ffb3bd;
+}
+
+.auction-unsold__list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.auction-unsold__item {
+  padding: 0.4rem 0.65rem;
+  border: 1px solid rgba(255, 93, 115, 0.25);
+  border-radius: 8px;
+  background: rgba(255, 93, 115, 0.05);
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.auction-summary__footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.75rem;
+  margin-top: 0.25rem;
+}
+
+.auction-summary__footer .arena-btn {
+  width: auto;
+  min-width: 280px;
+}
+
+/* Gallery/Battle locked-by-auction states; the normal manual screens keep
+   their original layout and controls. */
+
+.character-card__actions--single {
+  grid-template-columns: 1fr;
+}
+
+.team-pick.is-static,
+.team-pick:disabled {
+  pointer-events: none;
+  opacity: 1;
+  cursor: default;
+}
+
+.team-pick--unsold {
+  border-color: rgba(255, 93, 115, 0.35);
+  background: rgba(255, 93, 115, 0.07);
+  color: #ffb3bd;
+}
+
+.team-pick--pending {
+  border-color: #2c4242;
+  background: #0d1919;
+  color: var(--muted);
+}
+
+.gallery-footer__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.75rem;
+  width: 100%;
+}
+
 /* ------------------------------------------------------------ animations */
 
 @keyframes card-in {
@@ -824,6 +1402,93 @@ button {
   }
   50% {
     filter: drop-shadow(0 0 14px rgba(0, 240, 255, 0.35));
+  }
+}
+
+@keyframes holo-breathe {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes holo-sweep {
+  0% {
+    transform: translateX(-80%) rotate(6deg);
+    opacity: 0;
+  }
+  14% {
+    opacity: 0.9;
+  }
+  60% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translateX(80%) rotate(6deg);
+    opacity: 0;
+  }
+}
+
+@keyframes holo-reveal {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.94) rotateY(-12deg);
+    filter: saturate(1.8) hue-rotate(14deg) brightness(1.3);
+  }
+  55% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1) rotateY(0deg);
+    filter: none;
+  }
+}
+
+@keyframes holo-flash {
+  0% {
+    box-shadow:
+      0 0 0 1px rgba(0, 240, 255, 0.4),
+      0 24px 60px rgba(0, 0, 0, 0.55),
+      0 0 60px rgba(0, 240, 255, 0.55),
+      0 0 90px rgba(155, 92, 255, 0.45);
+  }
+  100% {
+    box-shadow:
+      0 0 0 1px rgba(0, 240, 255, 0.08),
+      0 24px 60px rgba(0, 0, 0, 0.55),
+      0 0 34px rgba(0, 240, 255, 0.22),
+      0 0 58px rgba(155, 92, 255, 0.18);
+  }
+}
+
+@keyframes holo-reveal-sweep {
+  0% {
+    transform: translateX(-130%) skewX(-10deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(130%) skewX(-10deg);
+    opacity: 0;
+  }
+}
+
+@keyframes holo-image-in {
+  0% {
+    opacity: 0.25;
+    transform: scale(1.08);
+    filter: saturate(1.7) brightness(1.2);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    filter: none;
   }
 }
 
@@ -869,11 +1534,92 @@ button {
     grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
   }
 
+  .reveal-stage {
+    gap: 0.65rem;
+  }
+
+  .reveal-card {
+    width: calc(50% - 0.4rem);
+    max-width: 230px;
+    padding: 0.65rem 0.65rem 0.9rem;
+    border-radius: 13px;
+  }
+
+  .reveal-stage--solo .reveal-card {
+    width: min(260px, 72vw);
+  }
+
+  .reveal-card__name {
+    font-size: 0.95rem;
+    margin-top: 0.6rem;
+    overflow-wrap: anywhere;
+  }
+
+  .reveal-card__universe {
+    font-size: 0.68rem;
+    letter-spacing: 0.1em;
+  }
+
+  .reveal-card__question {
+    font-size: 3.4rem;
+  }
+
+  .reveal-card__tap {
+    font-size: 0.56rem;
+    letter-spacing: 0.12em;
+    padding: 0.28rem 0.5rem;
+  }
+
+  .reveal-thumb {
+    width: 38px;
+    height: 38px;
+  }
+
   .reveal-actions .arena-btn,
   .gallery-footer .arena-btn,
   .battle-arena__actions .arena-btn,
   .battle-result__actions .arena-btn {
     width: 100%;
     min-width: 0;
+  }
+}
+
+@media (max-width: 900px) {
+  .auction-stage {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .auction-center {
+    grid-column: 1 / -1;
+    order: -1;
+    width: 100%;
+    max-width: 360px;
+    margin: 0 auto;
+  }
+}
+
+@media (max-width: 760px) {
+  .auction-stage {
+    grid-template-columns: 1fr;
+  }
+
+  .auction-center {
+    grid-column: auto;
+    order: -1;
+    max-width: 340px;
+  }
+
+  .auction-summary__footer .arena-btn,
+  .gallery-footer__actions .arena-btn {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .auction-player {
+    padding: 1rem;
+  }
+
+  .auction-stat {
+    padding: 0.5rem 0.55rem;
   }
 }

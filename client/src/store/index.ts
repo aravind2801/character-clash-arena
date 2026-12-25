@@ -1,5 +1,6 @@
 export { useGame, useGameStore } from "./gameStore";
 export type {
+  AuctionActionOutcome,
   BattleResult,
   Character,
   GameState,

@@ -43,12 +43,19 @@ function TeamPreview({ label, members, tone }: TeamPreviewProps) {
 }
 
 export const BattleSimulation = () => {
-  const { teams, battleResult, setBattleResult, setStatus, newGame } = useGame();
+  const { topic, teams, auction, battleResult, setBattleResult, setStatus, newGame } =
+    useGame();
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const navigate = useNavigate();
 
-  const canBattle = teams.team1.length > 0 && teams.team2.length > 0;
+  const auctionInProgress = auction.stage === "bidding";
+  const auctionLocked =
+    auction.stage === "bidding" || auction.stage === "complete";
+  const canBattle =
+    !auctionInProgress &&
+    teams.team1.length > 0 &&
+    teams.team2.length > 0;
 
   const runBattle = async () => {
     if (!canBattle || loading) return;
@@ -90,8 +97,12 @@ export const BattleSimulation = () => {
   };
 
   const handleEditTeams = () => {
-    setStatus("gallery");
-    navigate("/gallery");
+    if (auction.stage === "complete") {
+      setStatus("auction");
+      navigate("/auction");
+      return;
+    }
+    navigate("/");
   };
 
   const handleNewGame = () => {
@@ -114,12 +125,19 @@ export const BattleSimulation = () => {
         <Navbar />
         <main className="arena-shell">
           <div className="arena-panel empty-state">
-            <h1 className="arena-title">TEAMS NOT READY</h1>
+            <h1 className="arena-title">
+              {auctionInProgress ? "AUCTION IN PROGRESS" : "TEAMS NOT READY"}
+            </h1>
             <p className="arena-subtitle">
-              Both teams need at least one character before the battle can begin.
+              {auctionInProgress
+                ? "Finish assigning characters in the auction before entering the Battle Arena."
+                : "Both teams need at least one character before the battle can begin."}
             </p>
-            <Link className="arena-btn" to="/gallery">
-              BACK TO GALLERY
+            <Link
+              className="arena-btn"
+              to={auctionLocked ? "/auction" : "/"}
+            >
+              {auctionLocked ? "BACK TO AUCTION" : "BACK TO SELECTION"}
             </Link>
           </div>
         </main>
@@ -133,12 +151,7 @@ export const BattleSimulation = () => {
 
       <main className="arena-shell">
         <header className="arena-hero">
-          <p className="arena-kicker">STEP 4 OF 4</p>
-          <h1 className="arena-title">BATTLE ARENA</h1>
-          <p className="arena-subtitle">
-            Two lineups enter. One leaves victorious. The result is
-            deterministic — the same teams always produce the same winner.
-          </p>
+          <h1 className="arena-title">{topic}</h1>
         </header>
 
         {battleResult.completed ? (
@@ -167,7 +180,7 @@ export const BattleSimulation = () => {
                 type="button"
                 onClick={handleEditTeams}
               >
-                EDIT TEAMS
+                {auctionLocked ? "AUCTION SUMMARY" : "EDIT TEAMS"}
               </button>
               <button
                 className="arena-btn arena-btn--violet"
@@ -209,7 +222,7 @@ export const BattleSimulation = () => {
                 onClick={handleEditTeams}
                 disabled={loading}
               >
-                BACK TO TEAMS
+                {auctionLocked ? "AUCTION SUMMARY" : "BACK TO TEAMS"}
               </button>
             </div>
 

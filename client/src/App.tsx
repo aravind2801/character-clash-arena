@@ -1,8 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Selection } from "./pages/Selection";
-import { Reveal } from "./pages/Reveal";
-import { Gallery } from "./pages/Gallery";
+import { Auction } from "./pages/Auction";
 import { BattleSimulation } from "./pages/BattleSimulation";
 
 interface ErrorBoundaryProps {
@@ -49,9 +48,11 @@ export default function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/" element={<Selection />} />
-          <Route path="/reveal" element={<Reveal />} />
-          <Route path="/gallery" element={<Gallery />} />
+          <Route path="/auction" element={<Auction />} />
           <Route path="/battle" element={<BattleSimulation />} />
+          {/* Legacy routes redirect into the auction; they never show a roster. */}
+          <Route path="/reveal" element={<Navigate to="/auction" replace />} />
+          <Route path="/gallery" element={<Navigate to="/auction" replace />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </BrowserRouter>

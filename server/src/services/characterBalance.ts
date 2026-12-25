@@ -72,6 +72,17 @@ export interface SelectionOptions {
    * universes such as Pokémon that want to keep weaker picks rare.
    */
   tierCaps?: Partial<Record<StrengthTier, number>>;
+  /**
+   * IDs used in recent games that should be strongly deprioritised so
+   * rotations favour characters that have not appeared lately.
+   */
+  discourageIds?: ReadonlySet<string>;
+  /**
+   * Skip updating the in-memory recent-selection list. Rotation-aware
+   * discovery composes several partial selections and records the final
+   * combined roster once instead.
+   */
+  skipRecentTracking?: boolean;
 }
 
 export interface ClassifyOptions {
@@ -593,6 +604,19 @@ function recentMultiplier(universeKey: string, id: string): number {
   return 1;
 }
 
+function selectionMultiplier(
+  options: SelectionOptions,
+  id: string
+): number {
+  const recency = recentMultiplier(options.universeKey, id);
+
+  if (options.discourageIds?.has(id)) {
+    return Math.min(recency, 0.01);
+  }
+
+  return recency;
+}
+
 function rememberSelection(
   universeKey: string,
   selected: BalancedCandidate[]
@@ -613,6 +637,19 @@ function rememberSelection(
   }
 
   recentSelections.set(universeKey, next);
+}
+
+/**
+ * Public wrapper used by rotation-aware discovery after it has assembled the
+ * final roster from fresh and fallback selections.
+ */
+export function rememberSelectedRoster(
+  universeKey: string,
+  selected: BalancedCandidate[]
+): void {
+  if (selected.length > 0) {
+    rememberSelection(universeKey, selected);
+  }
 }
 
 function randomUnit(): number {
@@ -872,7 +909,7 @@ function selectOnce(
 
       const weights = eligible.map((candidate) => {
         const base = prominenceWeight(candidate, maxLogPopularity);
-        const recency = recentMultiplier(options.universeKey, candidate.id);
+        const recency = selectionMultiplier(options, candidate.id);
         let diversity = 1;
 
         if (options.preferNewTraits && candidate.traits?.length) {
@@ -923,7 +960,7 @@ function selectOnce(
 
       const weights = eligible.map((candidate) => {
         const base = prominenceWeight(candidate, maxLogPopularity);
-        const recency = recentMultiplier(options.universeKey, candidate.id);
+        const recency = selectionMultiplier(options, candidate.id);
         let diversity = 1;
 
         if (options.preferNewTraits && candidate.traits?.length) {
@@ -980,7 +1017,7 @@ export function selectBalancedRoster(
       }));
   const selected = selectWithRetries(classified, requested, options);
 
-  if (selected.length > 0) {
+  if (selected.length > 0 && !options.skipRecentTracking) {
     rememberSelection(options.universeKey, selected);
   }
 

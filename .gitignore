@@ -28,3 +28,6 @@ node_modules/
 
 # Logs
 /*.log
+
+# Persistent runtime rotation history (written by the API server)
+/server/.data/

@@ -8,7 +8,9 @@
     "start": "node dist/app.js",
     "typecheck": "tsc --noEmit",
     "test:balance": "tsx verify-balance.ts",
-    "test:pokemon": "tsx verify-pokemon.ts"
+    "test:pokemon": "tsx verify-pokemon.ts",
+    "test:rotation": "tsx verify-rotation.ts",
+    "test:auction": "tsx verify-auction.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",
