@@ -15,19 +15,21 @@ import {
   passInAuction,
   skipInAuction,
   startAuctionEngine,
+  takeInAuction,
   type AuctionPlayer,
   type AuctionState,
   type AuctionTransition,
   type BidIncrement,
 } from "../auction/auctionEngine";
+import type {
+  BattleBreakdown,
+  BattleEngine,
+  BattleMode,
+  BattleMvp,
+  Character,
+} from "../types";
 
-export interface Character {
-  id: string;
-  name: string;
-  imageUrl: string;
-  universe: string;
-  extract?: string;
-}
+export type { Character } from "../types";
 
 export interface TeamAssignment {
   team1: Character[];
@@ -39,6 +41,16 @@ export interface BattleResult {
   winner: "team1" | "team2" | "tie" | null;
   explanation: string;
   completed: boolean;
+  mode: BattleMode;
+  engine?: BattleEngine;
+  closeMatch: boolean;
+  winChance?: number;
+  scoreShare?: { team1: number; team2: number };
+  mvp?: BattleMvp;
+  breakdown?: {
+    team1: BattleBreakdown;
+    team2: BattleBreakdown;
+  };
 }
 
 export type GameStatus = "selecting" | "auction" | "battle" | "complete";
@@ -81,13 +93,14 @@ export interface GameState {
   passAuctionCharacter: (player: AuctionPlayer) => AuctionActionOutcome;
   useAuctionSkip: (player: AuctionPlayer) => AuctionActionOutcome;
   acceptAuctionOffer: (player: AuctionPlayer) => AuctionActionOutcome;
+  takeAuctionCharacter: (player: AuctionPlayer) => AuctionActionOutcome;
   setBattleResult: (result: BattleResult) => void;
   newGame: () => void;
   setStatus: (status: GameStatus) => void;
 }
 
 const DEFAULT_BUDGET = 20;
-const STORE_VERSION = 6;
+const STORE_VERSION = 7;
 
 const emptyTeams = (): TeamAssignment => ({
   team1: [],
@@ -99,6 +112,8 @@ const emptyBattleResult = (): BattleResult => ({
   winner: null,
   explanation: "",
   completed: false,
+  mode: "peak",
+  closeMatch: false,
 });
 
 function createGameId(): string {
@@ -242,7 +257,8 @@ function isAuctionStateShape(value: unknown): value is AuctionState {
       candidate.stage === "complete") &&
     (candidate.phase === "open" ||
       candidate.phase === "pass-response" ||
-      candidate.phase === "skip-response") &&
+      candidate.phase === "skip-response" ||
+      candidate.phase === "zero-budget-choice") &&
     typeof candidate.budget === "number" &&
     Array.isArray(candidate.order) &&
     typeof candidate.currentIndex === "number" &&
@@ -273,6 +289,79 @@ function isBattleResultShape(value: unknown): value is BattleResult {
     typeof candidate.explanation === "string" &&
     typeof candidate.completed === "boolean"
   );
+}
+
+function normalizeBattleResult(value: unknown): BattleResult {
+  if (!isBattleResultShape(value)) return emptyBattleResult();
+  const candidate = value as Partial<BattleResult> & Record<string, unknown>;
+  const engine =
+    candidate.engine === "anime-peak" ||
+    candidate.engine === "pokemon-peak" ||
+    candidate.engine === "generic"
+      ? candidate.engine
+      : undefined;
+  const mvpRaw = candidate.mvp as Partial<BattleMvp> | undefined;
+  const mvp =
+    mvpRaw &&
+    typeof mvpRaw.name === "string" &&
+    typeof mvpRaw.peakForm === "string" &&
+    (mvpRaw.team === "team1" || mvpRaw.team === "team2")
+      ? {
+          name: mvpRaw.name,
+          team: mvpRaw.team,
+          peakForm: mvpRaw.peakForm,
+          ...(typeof mvpRaw.signatureMove === "string" &&
+          mvpRaw.signatureMove.trim()
+            ? { signatureMove: mvpRaw.signatureMove }
+            : {}),
+        }
+      : undefined;
+  const share = candidate.scoreShare as
+    | { team1?: unknown; team2?: unknown }
+    | undefined;
+  const scoreShare =
+    share &&
+    typeof share.team1 === "number" &&
+    Number.isFinite(share.team1) &&
+    typeof share.team2 === "number" &&
+    Number.isFinite(share.team2)
+      ? { team1: share.team1, team2: share.team2 }
+      : undefined;
+  const breakdownRaw = candidate.breakdown as
+    | { team1?: unknown; team2?: unknown }
+    | undefined;
+  const validBreakdownTeam = (
+    team: unknown
+  ): team is BattleBreakdown => {
+    if (!team || typeof team !== "object") return false;
+    const values = team as Record<string, unknown>;
+    return ["rawPower", "speed", "iqStrategy", "synergyBonus"].every(
+      (key) => typeof values[key] === "number" && Number.isFinite(values[key])
+    );
+  };
+  const breakdown =
+    breakdownRaw &&
+    validBreakdownTeam(breakdownRaw.team1) &&
+    validBreakdownTeam(breakdownRaw.team2)
+      ? { team1: breakdownRaw.team1, team2: breakdownRaw.team2 }
+      : undefined;
+
+  return {
+    winner: candidate.winner ?? null,
+    explanation:
+      typeof candidate.explanation === "string" ? candidate.explanation : "",
+    completed: Boolean(candidate.completed),
+    mode: candidate.mode === "base" ? "base" : "peak",
+    ...(engine ? { engine } : {}),
+    closeMatch: Boolean(candidate.closeMatch),
+    ...(typeof candidate.winChance === "number" &&
+    Number.isFinite(candidate.winChance)
+      ? { winChance: candidate.winChance }
+      : {}),
+    ...(scoreShare ? { scoreShare } : {}),
+    ...(mvp ? { mvp } : {}),
+    ...(breakdown ? { breakdown } : {}),
+  };
 }
 
 function createSelectionState(topic = "", characterCount = 10): GameState {
@@ -414,6 +503,9 @@ export const useGameStore = create<GameState>()(
         acceptAuctionOffer: (player) =>
           applyAuctionTransition((auction) => acceptInAuction(auction, player)),
 
+        takeAuctionCharacter: (player) =>
+          applyAuctionTransition((auction) => takeInAuction(auction, player)),
+
         setBattleResult: (battleResult) =>
           set((state) => {
             if (battleResult.completed && state.characters.length > 0) {
@@ -489,9 +581,7 @@ export const useGameStore = create<GameState>()(
           version >= 5 && isAuctionStateShape(state.auction)
             ? state.auction
             : createIdleAuctionState();
-        const battleResult = isBattleResultShape(state.battleResult)
-          ? state.battleResult
-          : emptyBattleResult();
+        const battleResult = normalizeBattleResult(state.battleResult);
 
         const canResumeAuction =
           characters.length >= 2 &&
@@ -565,9 +655,7 @@ export const useGameStore = create<GameState>()(
         if (!isAuctionStateShape(merged.auction)) {
           merged.auction = createIdleAuctionState();
         }
-        if (!isBattleResultShape(merged.battleResult)) {
-          merged.battleResult = emptyBattleResult();
-        }
+        merged.battleResult = normalizeBattleResult(merged.battleResult);
         if (
           !Number.isInteger(merged.budgetPerPlayer) ||
           merged.budgetPerPlayer < MIN_BUDGET ||

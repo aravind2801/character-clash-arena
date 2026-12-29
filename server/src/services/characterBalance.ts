@@ -1,4 +1,5 @@
 import { randomInt } from "node:crypto";
+import type { CombatProfile } from "../types";
 
 /**
  * Internal strength / rarity tiers used only by the selection engine.
@@ -56,6 +57,8 @@ export interface BalancedCandidate {
   groupKey?: string;
   /** A source-verified tier that must not be overridden by text heuristics. */
   fixedTier?: StrengthTier;
+  /** Hidden strength/powers profile used only for battle simulation. */
+  combat?: CombatProfile;
 }
 
 export interface SelectionOptions {

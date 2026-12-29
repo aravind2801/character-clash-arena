@@ -10,12 +10,14 @@ import {
   canPlayerBid,
   canPlayerPass,
   canPlayerSkip,
+  canPlayerTake,
   createIdleAuctionState,
   getAuctionInvariantErrors,
   getRequiredBid,
   passInAuction,
   skipInAuction,
   startAuctionEngine,
+  takeInAuction,
   type AuctionState,
   type AuctionTransition,
 } from "../client/src/auction/auctionEngine";
@@ -218,44 +220,47 @@ test("bids never exceed remaining budget and budgets never go negative", () => {
   assert.equal(state.results["char-1"].price, 2);
   assert.equal(state.players.player2.remainingBudget, 0);
 
-  assert.equal(state.turn, "player2");
-  assert.equal(canPlayerBid(state, "player2"), false);
-  rejected(bidInAuction(state, "player2"), "bid with no budget");
-
-  state = ok(passInAuction(state, "player2"), "P2 passes without bidding");
-  assert.equal(state.phase, "pass-response");
+  // Player 2 is out of CR, so Player 1 (still with 2 CR) chooses the
+  // remaining cards: TAKE costs 1 CR, PASS sends the card to Player 2.
+  assert.equal(state.phase, "zero-budget-choice");
   assert.equal(state.turn, "player1");
-  state = ok(bidInAuction(state, "player1"), "P1 claims at starting bid");
+  assert.equal(canPlayerBid(state, "player2"), false);
+  assert.equal(canPlayerBid(state, "player1"), false);
+  assert.equal(canPlayerTake(state, "player1"), true);
+  assert.equal(canPlayerPass(state, "player1"), true);
+  assert.equal(canPlayerSkip(state, "player1"), false);
+  assert.equal(canPlayerTake(state, "player2"), false);
+  assert.equal(canPlayerPass(state, "player2"), false);
+  rejected(bidInAuction(state, "player2"), "bid with no budget");
+  rejected(bidInAuction(state, "player1"), "bid during zero-budget choice");
+  rejected(takeInAuction(state, "player2"), "broke player cannot take");
+  rejected(skipInAuction(state, "player1"), "skip during zero-budget choice");
+
+  state = ok(takeInAuction(state, "player1"), "P1 takes char 2");
   assert.equal(state.results["char-2"].status, "player1");
   assert.equal(state.results["char-2"].price, 1);
+  assert.equal(state.results["char-2"].acquisition, "take");
   assert.equal(state.players.player1.remainingBudget, 1);
-
+  assert.equal(state.phase, "zero-budget-choice");
   assert.equal(state.turn, "player1");
-  state = ok(bidInAuction(state, "player1"), "P1 spends last credit");
-  assert.equal(state.players.player1.remainingBudget, 1);
-  assert.equal(state.players.player2.remainingBudget, 0);
-  assert.equal(canPlayerBid(state, "player2"), false);
-  state = ok(passInAuction(state, "player2"), "P2 passes");
+
+  state = ok(takeInAuction(state, "player1"), "P1 spends last credit");
   assert.equal(state.results["char-3"].status, "player1");
   assert.equal(state.results["char-3"].price, 1);
   assert.equal(state.players.player1.remainingBudget, 0);
+  assert.equal(state.players.player2.remainingBudget, 0);
+  assert.equal(state.players.player1.filled, 2);
+  assert.equal(state.players.player2.filled, 1);
 
-  let guard = 0;
-  while (state.stage === "bidding") {
-    guard += 1;
-    assert.ok(guard < 50, "auction loop did not terminate");
-    const actor = state.turn;
-    assert.equal(canPlayerBid(state, actor), false);
-    state = ok(passInAuction(state, actor), "pass with no budget");
-  }
-
+  // Both players now have 0 CR, so the rest cannot be taken and is UNSOLD.
   assert.equal(state.stage, "complete");
   assert.ok(state.players.player1.remainingBudget >= 0);
   assert.ok(state.players.player2.remainingBudget >= 0);
-  assert.equal(state.players.player1.filled, 2);
-  assert.equal(state.players.player2.filled, 1);
   assert.equal(state.results["char-4"].status, "unsold");
   assert.equal(state.results["char-10"].status, "unsold");
+  for (const id of ["char-4", "char-5", "char-6", "char-7", "char-8", "char-9", "char-10"]) {
+    assert.equal(state.results[id].price, 0);
+  }
 
   // Bidding exactly the remaining budget is allowed.
   let exact = start(3);
@@ -268,7 +273,7 @@ test("bids never exceed remaining budget and budgets never go negative", () => {
   assert.equal(exact.players.player1.remainingBudget, 0);
 });
 
-test("the opening player must bid before passing, while skip is usable immediately with a no-budget pass fallback", () => {
+test("the opening player must bid before passing, while skip is usable immediately and zero-budget take choices finish cleanly", () => {
   let state = start(20);
   const before = snapshot(state);
 
@@ -324,30 +329,196 @@ test("the opening player must bid before passing, while skip is usable immediate
   assert.equal(state.starter, "player1");
   assert.equal(state.turn, "player1");
 
-  // With no CR for the 1 CR opening bid, pass is allowed so the auction can
-  // never deadlock.
+  // Once Player 1 spends their last CR, Player 2 (still holding 1 CR) chooses
+  // the remaining cards. Taking the next card uses Player 2's final CR and
+  // leaves both players with 0 CR, so the rest are UNSOLD.
   let broke = start(1);
   broke = ok(bidInAuction(broke, "player1"), "P1 bids last CR");
   broke = ok(passInAuction(broke, "player2"), "P2 passes");
   assert.equal(broke.results["char-1"].status, "player1");
   assert.equal(broke.players.player1.remainingBudget, 0);
+  assert.equal(broke.players.player2.remainingBudget, 1);
+  assert.equal(broke.phase, "zero-budget-choice");
   assert.equal(broke.starter, "player2");
-  assert.equal(canPlayerPass(broke, "player2"), false);
-  assert.equal(canPlayerSkip(broke, "player2"), true);
-  broke = ok(bidInAuction(broke, "player2"), "P2 opens char 2");
-  broke = ok(passInAuction(broke, "player1"), "P1 has no budget and passes");
-  assert.equal(broke.results["char-2"].status, "player2");
-  assert.equal(broke.players.player2.remainingBudget, 0);
-  assert.equal(broke.starter, "player1");
-  assert.equal(broke.turn, "player1");
+  assert.equal(broke.turn, "player2");
+  assert.equal(canPlayerBid(broke, "player2"), false);
+  assert.equal(canPlayerTake(broke, "player2"), true);
+  assert.equal(canPlayerPass(broke, "player2"), true);
+  assert.equal(canPlayerSkip(broke, "player2"), false);
   assert.equal(canPlayerBid(broke, "player1"), false);
-  assert.equal(canPlayerPass(broke, "player1"), true);
-  assert.equal(canPlayerSkip(broke, "player1"), true);
-  broke = ok(passInAuction(broke, "player1"), "broke P1 passes");
-  assert.equal(broke.phase, "pass-response");
-  broke = ok(passInAuction(broke, "player2"), "broke P2 declines");
+  assert.equal(canPlayerTake(broke, "player1"), false);
+  broke = ok(takeInAuction(broke, "player2"), "P2 takes char 2");
+  assert.equal(broke.results["char-2"].status, "player2");
+  assert.equal(broke.results["char-2"].price, 1);
+  assert.equal(broke.results["char-2"].acquisition, "take");
+  assert.equal(broke.players.player2.remainingBudget, 0);
+  assert.equal(broke.stage, "complete");
   assert.equal(broke.results["char-3"].status, "unsold");
   assert.equal(broke.results["char-3"].price, 0);
+});
+
+test("when one player has no CR, the other chooses TAKE or PASS for every remaining card", () => {
+  // Budget 8 each. P2 wins char 1 for all 8 CR, leaving P1 with 8 CR and P2
+  // with 0 CR — the exact scenario from the rule: P1 now chooses each card.
+  let state = start(8);
+  state = ok(bidInAuction(state, "player1"), "open 1 CR");
+  state = ok(bidInAuction(state, "player2", BIG_BID_INCREMENT), "P2 raises to 4 CR");
+  state = ok(bidInAuction(state, "player1", BIG_BID_INCREMENT), "P1 raises to 7 CR");
+  state = ok(bidInAuction(state, "player2"), "P2 bids all 8 CR");
+  state = ok(passInAuction(state, "player1"), "P1 passes");
+
+  assert.equal(state.results["char-1"].status, "player2");
+  assert.equal(state.results["char-1"].price, 8);
+  assert.equal(state.players.player1.remainingBudget, 8);
+  assert.equal(state.players.player2.remainingBudget, 0);
+  assert.equal(state.players.player2.filled, 1);
+  assert.equal(state.phase, "zero-budget-choice");
+  assert.equal(state.turn, "player1");
+  assert.equal(state.currentIndex, 1);
+  assert.equal(getRequiredBid(state), null);
+  assert.equal(canPlayerBid(state, "player1"), false);
+  assert.equal(canPlayerSkip(state, "player1"), false);
+  assert.equal(canPlayerTake(state, "player1"), true);
+  assert.equal(canPlayerPass(state, "player1"), true);
+
+  // Rejected actions leave the chooser state untouched.
+  rejected(acceptInAuction(state, "player1"), "no skip offer to accept");
+  rejected(takeInAuction(state, "player2"), "player with 0 CR cannot take");
+  rejected(passInAuction(state, "player2"), "player with 0 CR cannot pass");
+  rejected(bidInAuction(state, "player1"), "no bidding in zero-budget choice");
+  rejected(skipInAuction(state, "player1"), "no skip in zero-budget choice");
+  state = ok(takeInAuction(state, "player1"), "P1 takes char 2");
+
+  // TAKE: card goes to Player 1 for the 1 CR starting bid.
+  assert.equal(state.results["char-2"].status, "player1");
+  assert.equal(state.results["char-2"].price, 1);
+  assert.equal(state.results["char-2"].acquisition, "take");
+  assert.equal(state.players.player1.remainingBudget, 7);
+  assert.equal(state.players.player1.filled, 1);
+  assert.equal(state.phase, "zero-budget-choice");
+  assert.equal(state.turn, "player1");
+
+  // PASS: card goes directly to Player 2 for free while their slot is open.
+  state = ok(passInAuction(state, "player1"), "P1 passes char 3");
+  assert.equal(state.results["char-3"].status, "player2");
+  assert.equal(state.results["char-3"].price, 0);
+  assert.equal(state.results["char-3"].acquisition, "gift");
+  assert.equal(state.players.player2.remainingBudget, 0);
+  assert.equal(state.players.player2.filled, 2);
+  assert.equal(state.players.player1.remainingBudget, 7);
+  assert.equal(state.phase, "zero-budget-choice");
+  assert.equal(state.turn, "player1");
+
+  // Continue choosing in card order: TAKE chars 4, 6, 8; PASS chars 5, 7, 9
+  // so P1 stays at 8 CR minus 4 takes = 4 CR, while P2 fills slots 3–5 free.
+  const choices: Array<["char-4" | "char-5" | "char-6" | "char-7" | "char-8" | "char-9", "take" | "pass"]> = [
+    ["char-4", "take"],
+    ["char-5", "pass"],
+    ["char-6", "take"],
+    ["char-7", "pass"],
+    ["char-8", "take"],
+    ["char-9", "pass"],
+  ];
+
+  for (const [id, choice] of choices) {
+    assert.equal(state.phase, "zero-budget-choice");
+    assert.equal(state.turn, "player1");
+    if (choice === "take") {
+      state = ok(takeInAuction(state, "player1"), `P1 takes ${id}`);
+      assert.equal(state.results[id].status, "player1");
+      assert.equal(state.results[id].price, 1);
+      assert.equal(state.results[id].acquisition, "take");
+    } else {
+      state = ok(passInAuction(state, "player1"), `P1 passes ${id}`);
+      assert.equal(state.results[id].status, "player2");
+      assert.equal(state.results[id].price, 0);
+      assert.equal(state.results[id].acquisition, "gift");
+    }
+  }
+
+  // Player 2's slots are now full (char 1 + four gifts). Player 1's PASS on
+  // the final card must mark it UNSOLD instead of overfilling Player 2.
+  assert.equal(state.players.player2.filled, 5);
+  assert.equal(state.players.player1.filled, 4);
+  assert.equal(state.players.player1.remainingBudget, 4);
+  assert.equal(state.phase, "zero-budget-choice");
+  assert.equal(state.turn, "player1");
+  state = ok(passInAuction(state, "player1"), "P1 passes char 10 with P2 full");
+  assert.equal(state.results["char-10"].status, "unsold");
+  assert.equal(state.results["char-10"].price, 0);
+  assert.equal(state.results["char-10"].acquisition, null);
+  assert.equal(state.players.player2.filled, 5);
+  assert.equal(state.players.player1.filled, 4);
+  assert.equal(state.players.player1.remainingBudget, 4);
+  assert.equal(state.stage, "complete");
+  assert.equal(Object.keys(state.results).length, 10);
+});
+
+test("the zero-budget chooser cannot TAKE when their own team is full, but PASS can still gift to an open opponent", () => {
+  let state = start(8, roster(6));
+
+  state = ok(bidInAuction(state, "player1"), "open 1 CR");
+  state = ok(bidInAuction(state, "player2", BIG_BID_INCREMENT), "P2 raises to 4 CR");
+  state = ok(bidInAuction(state, "player1", BIG_BID_INCREMENT), "P1 raises to 7 CR");
+  state = ok(bidInAuction(state, "player2"), "P2 bids all 8 CR");
+  state = ok(passInAuction(state, "player1"), "P1 passes");
+  assert.equal(state.players.player1.remainingBudget, 8);
+  assert.equal(state.players.player2.remainingBudget, 0);
+
+  // Player 1 takes chars 2, 3 and 4, filling all three of their slots.
+  for (const id of ["char-2", "char-3", "char-4"]) {
+    state = ok(takeInAuction(state, "player1"), `P1 takes ${id}`);
+    assert.equal(state.results[id].status, "player1");
+    assert.equal(state.results[id].acquisition, "take");
+  }
+  assert.equal(state.players.player1.filled, 3);
+  assert.equal(state.players.player1.remainingBudget, 5);
+  assert.equal(state.players.player2.remainingBudget, 0);
+  assert.equal(state.phase, "zero-budget-choice");
+  assert.equal(state.turn, "player1");
+  assert.equal(state.starter, "player1");
+  assert.equal(canPlayerTake(state, "player1"), false);
+  assert.equal(canPlayerPass(state, "player1"), true);
+  rejected(takeInAuction(state, "player1"), "full chooser cannot take");
+
+  // PASS still gifts the remaining cards to Player 2 while their slots are
+  // open, filling the rest of Player 2's roster for free.
+  state = ok(passInAuction(state, "player1"), "P1 passes char 5");
+  assert.equal(state.results["char-5"].status, "player2");
+  assert.equal(state.results["char-5"].acquisition, "gift");
+  assert.equal(state.players.player2.filled, 2);
+  assert.equal(state.phase, "zero-budget-choice");
+  state = ok(passInAuction(state, "player1"), "P1 passes char 6");
+  assert.equal(state.results["char-6"].status, "player2");
+  assert.equal(state.results["char-6"].acquisition, "gift");
+  assert.equal(state.players.player2.filled, 3);
+  assert.equal(state.stage, "complete");
+  assert.equal(state.players.player1.filled, 3);
+  assert.equal(state.players.player2.filled, 3);
+});
+
+test("a zero-budget-choice state survives JSON persistence and resumes identically", () => {
+  let state = start(8, roster(4));
+  state = ok(bidInAuction(state, "player1"), "open 1 CR");
+  state = ok(bidInAuction(state, "player2", BIG_BID_INCREMENT), "P2 raises to 4 CR");
+  state = ok(bidInAuction(state, "player1", BIG_BID_INCREMENT), "P1 raises to 7 CR");
+  state = ok(bidInAuction(state, "player2"), "P2 bids all 8 CR");
+  state = ok(passInAuction(state, "player1"), "P1 passes");
+
+  assert.equal(state.phase, "zero-budget-choice");
+  const restored = JSON.parse(JSON.stringify(state)) as AuctionState;
+  assert.deepEqual(restored, state);
+  assert.deepEqual(getAuctionInvariantErrors(restored), []);
+
+  let resumed = restored;
+  resumed = ok(takeInAuction(resumed, "player1"), "P1 resumes with TAKE");
+  assert.equal(resumed.results["char-2"].status, "player1");
+  assert.equal(resumed.results["char-2"].acquisition, "take");
+  resumed = ok(passInAuction(resumed, "player1"), "P1 resumes with PASS");
+  assert.equal(resumed.results["char-3"].status, "player2");
+  assert.equal(resumed.results["char-3"].acquisition, "gift");
+  assert.equal(resumed.phase, "zero-budget-choice");
+  assert.deepEqual(getAuctionInvariantErrors(resumed), []);
 });
 
 test("BID +3 opens at 3 CR and raises the current bid by 3 CR while respecting budget", () => {
@@ -563,7 +734,8 @@ test("when Player 2 fills all slots, remaining characters auto-assign to Player 
 test("auto-assignment respects the other player's slots and budget, including partial budget", () => {
   // Budget 5 each. Player 2 fills all five slots on character 7 with exactly
   // 5 CR spent (including one free skip accept), leaving Player 1 with 2
-  // filled slots and 3 CR. The last three characters auto-assign to Player 1.
+  // filled slots and 3 CR. The last three characters are chosen by Player 1
+  // under the zero-budget rule and taken for 1 CR each.
   let state = start(5);
 
   state = ok(bidInAuction(state, "player1")); // char 1: P1 wins 1 CR
@@ -606,17 +778,28 @@ test("auto-assignment respects the other player's slots and budget, including pa
   assert.equal(state.results["char-7"].price, 2);
   assert.equal(state.players.player2.filled, 5);
   assert.equal(state.players.player2.remainingBudget, 0);
+  assert.equal(state.players.player1.filled, 2);
+  assert.equal(state.players.player1.remainingBudget, 3);
+
+  // P2 has filled all slots and has 0 CR; P1 still has 3 CR and chooses the
+  // last three cards, taking each for 1 CR.
+  assert.equal(state.phase, "zero-budget-choice");
+  assert.equal(state.turn, "player1");
+  for (const id of ["char-8", "char-9", "char-10"]) {
+    assert.equal(state.stage, "bidding");
+    assert.equal(state.phase, "zero-budget-choice");
+    assert.equal(state.turn, "player1");
+    state = ok(takeInAuction(state, "player1"), `P1 takes ${id}`);
+    assert.equal(state.results[id].status, "player1");
+    assert.equal(state.results[id].acquisition, "take");
+    assert.equal(state.results[id].price, 1);
+  }
 
   assert.equal(state.stage, "complete");
   assert.equal(state.players.player1.filled, 5);
   assert.equal(state.players.player1.remainingBudget, 0);
   assert.equal(state.players.player2.filled, 5);
   assert.equal(state.players.player2.remainingBudget, 0);
-  for (const id of ["char-8", "char-9", "char-10"]) {
-    assert.equal(state.results[id].status, "player1");
-    assert.equal(state.results[id].acquisition, "auto");
-    assert.equal(state.results[id].price, 1);
-  }
 
   // Budget 9 each. Player 2 wins char 1 for 8 CR (1 CR left), then Player 1
   // fills all five slots by char 6 with 1 CR left. Of the four remaining

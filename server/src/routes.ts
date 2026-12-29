@@ -385,14 +385,16 @@ router.post("/get-character-image", async (req: Request, res: Response) => {
 // Battle simulation endpoint
 router.post("/simulate-battle", async (req: Request, res: Response) => {
   try {
-    const { team1, team2 } = req.body ?? {};
+    const { team1, team2, mode } = req.body ?? {};
 
     if (!Array.isArray(team1) || !Array.isArray(team2)) {
       res.status(400).json({ error: "team1 and team2 must be arrays" });
       return;
     }
 
-    const result = await simulateBattle(team1, team2);
+    const result = await simulateBattle(team1, team2, {
+      mode: mode === "base" ? "base" : "peak",
+    });
     res.json({ result });
   } catch (error: unknown) {
     console.error("Battle simulation error:", error);

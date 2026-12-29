@@ -66,7 +66,14 @@ async function main(): Promise<void> {
       `trial ${trial + 1} returned duplicate evolutionary families`
     );
 
-    const allowedFields = new Set(["id", "name", "universe", "extract", "imageUrl"]);
+    const allowedFields = new Set([
+      "id",
+      "name",
+      "universe",
+      "extract",
+      "imageUrl",
+      "combat",
+    ]);
     for (const character of details.characters) {
       assert(
         Object.keys(character).every((key) => allowedFields.has(key)),

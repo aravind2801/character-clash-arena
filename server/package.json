@@ -10,7 +10,8 @@
     "test:balance": "tsx verify-balance.ts",
     "test:pokemon": "tsx verify-pokemon.ts",
     "test:rotation": "tsx verify-rotation.ts",
-    "test:auction": "tsx verify-auction.ts"
+    "test:auction": "tsx verify-auction.ts",
+    "test:battle": "tsx verify-battle.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",

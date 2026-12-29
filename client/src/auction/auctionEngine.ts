@@ -16,10 +16,14 @@ export const MAX_BUDGET = 9999;
 export const SKIP_LIMIT = 1;
 
 export type AuctionPlayer = "player1" | "player2";
-export type AuctionPhase = "open" | "pass-response" | "skip-response";
+export type AuctionPhase =
+  | "open"
+  | "pass-response"
+  | "skip-response"
+  | "zero-budget-choice";
 export type AuctionStage = "setup" | "bidding" | "complete";
 export type AuctionOutcome = "player1" | "player2" | "unsold";
-export type AuctionAcquisition = "bid" | "free-skip" | "auto";
+export type AuctionAcquisition = "bid" | "free-skip" | "auto" | "take" | "gift";
 
 export interface AuctionPlayerState {
   budget: number;
@@ -109,7 +113,11 @@ export function getRequiredBid(
   state: AuctionState,
   increment: BidIncrement = BID_INCREMENT
 ): number | null {
-  if (state.stage !== "bidding" || state.phase === "skip-response") {
+  if (
+    state.stage !== "bidding" ||
+    state.phase === "skip-response" ||
+    state.phase === "zero-budget-choice"
+  ) {
     return null;
   }
 
@@ -161,9 +169,31 @@ export function canPlayerPass(state: AuctionState, player: AuctionPlayer): boole
 export function canPlayerSkip(state: AuctionState, player: AuctionPlayer): boolean {
   return (
     state.stage === "bidding" &&
+    state.phase !== "zero-budget-choice" &&
     state.turn === player &&
     !state.players[player].skipUsed
   );
+}
+
+/**
+ * When one player has 0 CR, the other player chooses each remaining card:
+ * TAKE assigns it to the player with CR for the 1 CR starting bid, while PASS
+ * sends it to the player without CR (or marks it UNSOLD if their team is full).
+ */
+export function canPlayerTake(
+  state: AuctionState,
+  player: AuctionPlayer
+): boolean {
+  if (
+    state.stage !== "bidding" ||
+    state.phase !== "zero-budget-choice" ||
+    state.turn !== player
+  ) {
+    return false;
+  }
+
+  const actor = state.players[player];
+  return actor.filled < actor.slots && actor.remainingBudget >= STARTING_BID;
 }
 
 export function canPlayerAcceptFree(
@@ -338,9 +368,7 @@ function finalizeCurrent(
     state.highestBidder = null;
   };
 
-  if (p1Full && p2Full) {
-    // Defensive: both teams cannot hold more characters. Any unexpected
-    // extra entries are explicitly unsold rather than silently dropped.
+  const markRemainingUnsold = () => {
     for (let index = nextIndex; index < total; index += 1) {
       const id = state.order[index];
       if (!state.results[id]) {
@@ -352,7 +380,43 @@ function finalizeCurrent(
         };
       }
     }
+  };
+
+  if (nextIndex >= total) {
     markComplete();
+    return succeed(state);
+  }
+
+  if (p1Full && p2Full) {
+    // Defensive: both teams cannot hold more characters. Any unexpected
+    // extra entries are explicitly unsold rather than silently dropped.
+    markRemainingUnsold();
+    markComplete();
+    return succeed(state);
+  }
+
+  const p1Broke = state.players.player1.remainingBudget === 0;
+  const p2Broke = state.players.player2.remainingBudget === 0;
+
+  if (p1Broke && p2Broke) {
+    // Nobody can pay the 1 CR take cost: remaining cards cannot enter either
+    // team, so they are all explicitly unsold.
+    markRemainingUnsold();
+    markComplete();
+    return succeed(state);
+  }
+
+  if (p1Broke !== p2Broke) {
+    // Exactly one player has 0 CR. The player who still has CR chooses each
+    // remaining card: TAKE assigns it to them for 1 CR, PASS sends it to the
+    // player with 0 CR when that player has an open slot (otherwise UNSOLD).
+    const chooser: AuctionPlayer = p1Broke ? "player2" : "player1";
+    state.currentIndex = nextIndex;
+    state.starter = chooser;
+    state.turn = chooser;
+    state.phase = "zero-budget-choice";
+    state.currentBid = 0;
+    state.highestBidder = null;
     return succeed(state);
   }
 
@@ -392,11 +456,6 @@ function finalizeCurrent(
     return succeed(state);
   }
 
-  if (nextIndex >= total) {
-    markComplete();
-    return succeed(state);
-  }
-
   state.currentIndex = nextIndex;
   state.starter = nextIndex % 2 === 0 ? "player1" : "player2";
   state.turn = state.starter;
@@ -421,6 +480,13 @@ export function bidInAuction(
 
   if (base.turn !== player) {
     return fail(base, "It is not that player's turn.");
+  }
+
+  if (base.phase === "zero-budget-choice") {
+    return fail(
+      base,
+      "One player has no CR left. The player with CR must TAKE or PASS this character."
+    );
   }
 
   if (base.phase === "skip-response") {
@@ -486,6 +552,17 @@ export function passInAuction(
     );
   }
 
+  if (base.phase === "zero-budget-choice") {
+    // The player with CR passes the card directly to the opponent who has
+    // 0 CR. It is a free gift only while that opponent still has an open slot.
+    const receiverPlayer = otherPlayer(player);
+    if (base.players[receiverPlayer].filled < base.players[receiverPlayer].slots) {
+      return finalizeCurrent(base, receiverPlayer, 0, "gift");
+    }
+
+    return finalizeCurrent(base, "unsold", 0, null);
+  }
+
   if (base.phase === "open") {
     // An existing valid bid wins immediately when the opponent passes.
     if (base.highestBidder !== null) {
@@ -520,6 +597,13 @@ export function skipInAuction(
 ): AuctionTransition {
   if (base.stage !== "bidding") {
     return fail(base, "The auction is not active.");
+  }
+
+  if (base.phase === "zero-budget-choice") {
+    return fail(
+      base,
+      "Skip is unavailable while the player with CR chooses TAKE or PASS for the remaining cards."
+    );
   }
 
   if (base.turn !== player) {
@@ -558,6 +642,44 @@ export function skipInAuction(
   // In a pass response the opponent already declined; in a skip response the
   // opponent also skipped. Both have declined, so the character is unsold.
   return finalizeCurrent(state, "unsold", 0, null);
+}
+
+export function takeInAuction(
+  base: AuctionState,
+  player: AuctionPlayer
+): AuctionTransition {
+  if (base.stage !== "bidding") {
+    return fail(base, "The auction is not active.");
+  }
+
+  if (base.phase !== "zero-budget-choice") {
+    return fail(
+      base,
+      "TAKE is only available when the other player has no CR left."
+    );
+  }
+
+  if (base.turn !== player) {
+    return fail(base, "It is not that player's turn to choose.");
+  }
+
+  const actor = base.players[player];
+
+  if (actor.filled >= actor.slots) {
+    return fail(
+      base,
+      `${getAuctionPlayerName(player)} has no open team slots left.`
+    );
+  }
+
+  if (actor.remainingBudget < STARTING_BID) {
+    return fail(
+      base,
+      `${getAuctionPlayerName(player)} needs ${STARTING_BID} CR to take this character.`
+    );
+  }
+
+  return finalizeCurrent(base, player, STARTING_BID, "take");
 }
 
 export function acceptInAuction(
@@ -682,6 +804,20 @@ export function getAuctionInvariantErrors(state: AuctionState): string[] {
         !state.players[otherPlayer(state.turn)].skipUsed
       ) {
         errors.push("skip response must follow a used skip");
+      }
+      if (state.phase === "zero-budget-choice") {
+        const chooser = state.players[state.turn];
+        const other = state.players[otherPlayer(state.turn)];
+        if (chooser.remainingBudget <= 0 || other.remainingBudget !== 0) {
+          errors.push(
+            "zero-budget choice must belong to the player with CR while the other has none"
+          );
+        }
+        if (chooser.filled >= chooser.slots && other.filled >= other.slots) {
+          errors.push(
+            "zero-budget choice must not remain when both teams are full"
+          );
+        }
       }
     }
   }

@@ -9,6 +9,11 @@ import {
   type StrengthTier,
 } from "./characterBalance";
 import type { AppearancePreference } from "./appearanceOptions";
+import { buildCombatProfile } from "./powerProfile";
+import {
+  buildAnimeCombatProfile,
+  isAnimeCharacterInfo,
+} from "./animeProfiles";
 import {
   getRotationContext,
   normalizeHistoryKey,
@@ -102,6 +107,8 @@ interface CharacterInfo extends BalancedCandidate {
   sourceUniverse?: string;
   /** Verified alternate names supplied by the discovery source (internal). */
   sourceAliases?: string[];
+  /** True when the character came from the anime/manga AniList source. */
+  sourceAnime?: boolean;
 }
 
 interface SearchResult {
@@ -2423,6 +2430,12 @@ interface PokemonTypeSlot {
 
 interface PokemonStatSlot {
   base_stat?: number;
+  stat?: { name?: string };
+}
+
+interface PokemonAbilitySlot {
+  ability?: { name?: string };
+  is_hidden?: boolean;
 }
 
 interface PokemonApiResponse {
@@ -2431,6 +2444,7 @@ interface PokemonApiResponse {
   species?: { name?: string; url?: string };
   types?: PokemonTypeSlot[];
   stats?: PokemonStatSlot[];
+  abilities?: PokemonAbilitySlot[];
   sprites?: {
     other?: {
       "official-artwork"?: { front_default?: string | null };
@@ -2445,6 +2459,10 @@ interface PokemonSpeciesResponse {
   is_mythical?: boolean;
   generation?: { name?: string };
   names?: Array<{ name?: string; language?: { name?: string } }>;
+  varieties?: Array<{
+    is_default?: boolean;
+    pokemon?: { name?: string; url?: string };
+  }>;
 }
 
 interface PokemonLeaf {
@@ -2460,7 +2478,12 @@ interface PokemonCandidate {
   artworkUrl: string;
   types: string[];
   generation: string;
+  /** Base-stat total of the strongest canonical form (base, Mega, Primal, ...). */
   baseStatTotal: number;
+  peakFormName: string;
+  peakSpeed: number;
+  peakOffense: number;
+  abilities: string[];
   isLegendary: boolean;
   isMythical: boolean;
   tier: StrengthTier;
@@ -2639,9 +2662,221 @@ async function runWithConcurrency<T, R>(
   return results;
 }
 
+function pokemonBaseStatTotal(pokemon: PokemonApiResponse): number {
+  return (pokemon.stats ?? []).reduce(
+    (total, stat) => total + (stat.base_stat ?? 0),
+    0
+  );
+}
+
+function pokemonStatValue(pokemon: PokemonApiResponse, statName: string): number {
+  const slot = (pokemon.stats ?? []).find(
+    (stat) => stat.stat?.name?.toLowerCase() === statName
+  );
+  return slot?.base_stat ?? 0;
+}
+
+function pokemonAbilitySlugs(pokemon: PokemonApiResponse): string[] {
+  const seen = new Set<string>();
+  const abilities: string[] = [];
+
+  for (const slot of pokemon.abilities ?? []) {
+    const slug = slot.ability?.name?.trim().toLowerCase();
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    abilities.push(slug);
+  }
+
+  return abilities;
+}
+
+const PEAK_FORM_PREFIXES: Record<string, string> = {
+  mega: "Mega",
+  primal: "Primal",
+  gmax: "Gigantamax",
+  eternamax: "Eternamax",
+  ultra: "Ultra",
+  origin: "Origin",
+  therian: "Therian",
+  crowned: "Crowned",
+  black: "Black",
+  white: "White",
+  resolute: "Resolute",
+  complete: "Complete",
+  hero: "Hero",
+  school: "School",
+  blade: "Blade",
+  shield: "Shield",
+  dusk: "Dusk Mane",
+  dawn: "Dawn Wings",
+  ice: "Ice Rider",
+  shadow: "Shadow Rider",
+  stellar: "Stellar",
+  terastal: "Terastal",
+  rapid: "Rapid Strike",
+  single: "Single Strike",
+  bloodmoon: "Bloodmoon",
+  wellspring: "Wellspring",
+  hearthflame: "Hearthflame",
+  cornerston: "Cornerstone",
+};
+
+/** Builds a canonical peak-form label such as "Primal Kyogre" or "Mega Diancie". */
+function formatPokemonPeakFormName(
+  displayName: string,
+  formSlug: string,
+  speciesSlug: string
+): string {
+  const normalizedForm = formSlug.trim().toLowerCase();
+  const normalizedSpecies = speciesSlug.trim().toLowerCase();
+  if (!normalizedForm || normalizedForm === normalizedSpecies) {
+    return displayName;
+  }
+
+  const prefix = `${normalizedSpecies}-`;
+  if (!normalizedForm.startsWith(prefix)) {
+    return displayName;
+  }
+
+  const tokens = normalizedForm
+    .slice(prefix.length)
+    .split("-")
+    .filter(Boolean);
+  if (tokens.length === 0) return displayName;
+
+  const nameParts: string[] = [];
+  const trailingParts: string[] = [];
+
+  for (const token of tokens) {
+    if (token === "x" || token === "y") {
+      trailingParts.push(token.toUpperCase());
+    } else if (PEAK_FORM_PREFIXES[token]) {
+      nameParts.push(PEAK_FORM_PREFIXES[token]);
+    } else {
+      nameParts.push(formatPokemonSlug(token));
+    }
+  }
+
+  if (nameParts.length === 0) return displayName;
+
+  const trailing = trailingParts.length > 0 ? ` ${trailingParts.join(" ")}` : "";
+  const knownPrefix = tokens.some(
+    (token) => PEAK_FORM_PREFIXES[token] && token !== "x" && token !== "y"
+  );
+
+  if (knownPrefix) {
+    return `${nameParts.join(" ")} ${displayName}${trailing}`;
+  }
+
+  return `${displayName} (${formatPokemonSlug(tokens.join("-"))})${trailing}`;
+}
+
+async function fetchPokemonForm(name: string): Promise<PokemonApiResponse | null> {
+  const slug = name.trim().toLowerCase();
+  if (!slug) return null;
+  const cacheKey = `pokemon:form:${slug}`;
+  const cached = readPokemonCache<PokemonApiResponse>(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const data = await fetchJson<PokemonApiResponse>(
+      `${POKEAPI_BASE}/pokemon/${encodeURIComponent(slug)}`
+    );
+    if (data.id) {
+      writePokemonCache(cacheKey, data);
+    }
+    return data;
+  } catch (error) {
+    console.warn(`PokéAPI form lookup "${slug}" failed:`, error);
+    return null;
+  }
+}
+
+function isFormOfSpecies(
+  pokemon: PokemonApiResponse,
+  speciesId: number,
+  speciesSlug: string
+): boolean {
+  const formSlug = pokemon.name?.trim().toLowerCase() ?? "";
+  const linkedSpeciesId = pokemon.species?.url
+    ? parsePokemonId(pokemon.species.url)
+    : null;
+  if (!pokemon.id || linkedSpeciesId !== speciesId || !formSlug) return false;
+  const normalizedSpecies = speciesSlug.trim().toLowerCase();
+  return (
+    formSlug === normalizedSpecies ||
+    formSlug.startsWith(`${normalizedSpecies}-`)
+  );
+}
+
+function isStrongerPeakForm(
+  candidate: PokemonApiResponse,
+  current: PokemonApiResponse
+): boolean {
+  const candidateBst = pokemonBaseStatTotal(candidate);
+  const currentBst = pokemonBaseStatTotal(current);
+  if (candidateBst !== currentBst) return candidateBst > currentBst;
+
+  const candidateTempo =
+    Math.max(
+      pokemonStatValue(candidate, "attack"),
+      pokemonStatValue(candidate, "special-attack")
+    ) + pokemonStatValue(candidate, "speed");
+  const currentTempo =
+    Math.max(
+      pokemonStatValue(current, "attack"),
+      pokemonStatValue(current, "special-attack")
+    ) + pokemonStatValue(current, "speed");
+  return candidateTempo > currentTempo;
+}
+
 /**
- * Enriches a final-evolution species with real typing, base-stat total,
- * legendary/mythical flags, generation, and official artwork.
+ * Resolves the species' strongest canonical form. PokéAPI exposes Mega,
+ * Primal, Crowned, Complete and other battle forms as separate varieties, so
+ * peak BST and peak stats are verified rather than assumed from the base form.
+ */
+export async function resolvePeakPokemonForm(
+  basePokemon: PokemonApiResponse,
+  species: PokemonSpeciesResponse,
+  speciesSlug: string,
+  speciesId: number
+): Promise<PokemonApiResponse> {
+  const peakCacheKey = `pokemon:peak-form:${speciesId}`;
+  const cached = readPokemonCache<PokemonApiResponse>(peakCacheKey);
+  if (cached && isFormOfSpecies(cached, speciesId, speciesSlug)) {
+    return cached;
+  }
+
+  const baseSlug = basePokemon.name?.trim().toLowerCase() ?? "";
+  const extraNames = [
+    ...new Set(
+      (species.varieties ?? [])
+        .map((variety) => variety.pokemon?.name?.trim().toLowerCase() ?? "")
+        .filter((name) => name.length > 0 && name !== baseSlug)
+    ),
+  ];
+
+  const extraForms = (
+    await runWithConcurrency(extraNames, 4, (name) => fetchPokemonForm(name))
+  ).filter(
+    (form): form is PokemonApiResponse =>
+      form !== null && isFormOfSpecies(form, speciesId, speciesSlug)
+  );
+
+  const candidates = [basePokemon, ...extraForms].filter((form) =>
+    isFormOfSpecies(form, speciesId, speciesSlug)
+  );
+  const peak = candidates.reduce((best, candidate) =>
+    isStrongerPeakForm(candidate, best) ? candidate : best
+  );
+
+  writePokemonCache(peakCacheKey, peak);
+  return peak;
+}
+
+/**
+ * Enriches a final-evolution species with peak-form typing, base-stat total,
+ * abilities, legendary/mythical flags, generation, and official artwork.
  */
 async function buildPokemonCandidate(
   leaf: PokemonLeaf,
@@ -2707,17 +2942,6 @@ async function buildPokemonCandidate(
     return null;
   }
 
-  const types = (pokemon.types ?? [])
-    .slice()
-    .sort((left, right) => (left.slot ?? 0) - (right.slot ?? 0))
-    .map((slot) => slot.type?.name ?? "")
-    .filter(Boolean);
-
-  const baseStatTotal = (pokemon.stats ?? []).reduce(
-    (total, stat) => total + (stat.base_stat ?? 0),
-    0
-  );
-
   const englishName = species.names
     ?.find((entry) => entry.language?.name === "en")
     ?.name?.trim();
@@ -2730,6 +2954,36 @@ async function buildPokemonCandidate(
   }
 
   const displayName = englishName;
+  const peakPokemon = await resolvePeakPokemonForm(
+    pokemon,
+    species,
+    speciesSlug,
+    leaf.id
+  );
+
+  const types = (peakPokemon.types ?? [])
+    .slice()
+    .sort((left, right) => (left.slot ?? 0) - (right.slot ?? 0))
+    .map((slot) => slot.type?.name ?? "")
+    .filter(Boolean);
+
+  const baseStatTotal = pokemonBaseStatTotal(peakPokemon);
+  const isDefaultForm =
+    (peakPokemon.name ?? "").trim().toLowerCase() ===
+    (pokemon.name ?? "").trim().toLowerCase();
+  const peakFormName = isDefaultForm
+    ? displayName
+    : formatPokemonPeakFormName(
+        displayName,
+        peakPokemon.name ?? speciesSlug,
+        speciesSlug
+      );
+  const abilities = pokemonAbilitySlugs(peakPokemon);
+  const peakSpeed = pokemonStatValue(peakPokemon, "speed");
+  const peakOffense = Math.max(
+    pokemonStatValue(peakPokemon, "attack"),
+    pokemonStatValue(peakPokemon, "special-attack")
+  );
 
   // Image identity: only accept official artwork keyed to this exact Pokédex
   // number.  Anything else (or a missing sprite) uses the ID-keyed artwork
@@ -2769,6 +3023,10 @@ async function buildPokemonCandidate(
     types,
     generation: species.generation?.name ?? "unknown",
     baseStatTotal,
+    peakFormName,
+    peakSpeed,
+    peakOffense,
+    abilities,
     isLegendary,
     isMythical,
     tier,
@@ -2927,6 +3185,16 @@ export async function discoverFromPokemonDetailed(
       groupKey: candidate.familyKey,
       sourceVerified: true,
       sourceUniverse: verifiedUniverse,
+      combat: buildCombatProfile({
+        baseStatTotal: candidate.baseStatTotal,
+        types: candidate.types,
+        abilities: candidate.abilities,
+        peakSpeed: candidate.peakSpeed,
+        peakOffense: candidate.peakOffense,
+        peakFormName: candidate.peakFormName,
+        isLegendary: candidate.isLegendary,
+        isMythical: candidate.isMythical,
+      }),
       traits: [
         ...(candidate.types[0] ? [`type:${candidate.types[0]}`] : []),
         `generation:${candidate.generation}`,
@@ -3310,6 +3578,7 @@ function collectAniListCharacters(
         sourceVerified: true,
         sourceUniverse: verifiedUniverse,
         sourceAliases: aliases,
+        sourceAnime: true,
       });
 
       if (characters.length >= limit) {
@@ -5088,6 +5357,10 @@ function addCharactersToPool(
         existing.sourceRole = character.sourceRole ?? existing.sourceRole;
       }
 
+      if (character.sourceAnime) {
+        existing.sourceAnime = true;
+      }
+
       continue;
     }
 
@@ -5131,11 +5404,46 @@ function withDeadline<T>(
  * ----------------------------------------------------------------------- */
 
 function toPublicRoster(characters: CharacterInfo[]): CharacterInfo[] {
-  return characters.map((character) => ({
-    id: character.id,
-    name: character.name,
-    universe: character.universe,
-    extract: character.extract,
-    imageUrl: character.imageUrl,
-  }));
+  return characters.map((character) => {
+    const tier = character.tier ?? character.fixedTier ?? "average";
+    const descriptionText = [character.classificationText, character.extract]
+      .filter(Boolean)
+      .join(" ");
+
+    let combat = character.combat;
+    if (!combat) {
+      if (
+        isAnimeCharacterInfo({
+          name: character.name,
+          universe: character.universe,
+          sourceAnime: character.sourceAnime,
+        })
+      ) {
+        // Anime characters receive canonical peak-form metadata and combat
+        // style tags (Never "no signature powers" for taijutsu fighters).
+        combat = buildAnimeCombatProfile({
+          name: character.name,
+          universe: character.universe,
+          tier,
+          text: descriptionText,
+        });
+      } else {
+        combat = buildCombatProfile({
+          tier,
+          // Only descriptive text is scanned for powers; the character's name is
+          // intentionally excluded from every battle calculation.
+          text: descriptionText,
+        });
+      }
+    }
+
+    return {
+      id: character.id,
+      name: character.name,
+      universe: character.universe,
+      extract: character.extract,
+      imageUrl: character.imageUrl,
+      combat,
+    };
+  });
 }

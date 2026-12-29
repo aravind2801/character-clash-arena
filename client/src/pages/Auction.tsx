@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type SyntheticEvent,
+} from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useGame } from "../store";
 import type { AuctionActionOutcome } from "../store/gameStore";
@@ -12,6 +18,7 @@ import {
   canPlayerBid,
   canPlayerPass,
   canPlayerSkip,
+  canPlayerTake,
   getAuctionPlayerName,
   getCurrentCharacterId,
   getRequiredBid,
@@ -23,14 +30,204 @@ import {
 } from "../auction/auctionEngine";
 
 const ACTION_DEBOUNCE_MS = 300;
+const CARD_FLIGHT_DURATION_MS = 950;
+
+interface TeamEntry {
+  character: Character;
+  result: AuctionResult;
+}
+
+interface Flight {
+  id: string;
+  character: Character;
+  player: AuctionPlayer;
+  from: { left: number; top: number; width: number; height: number };
+  delay: number;
+}
+
+interface TeamRosterProps {
+  player: AuctionPlayer;
+  entries: TeamEntry[];
+  arrivingIds?: Record<string, true>;
+  showPrice?: boolean;
+}
+
+function handleImageError(event: SyntheticEvent<HTMLImageElement>): void {
+  event.currentTarget.onerror = null;
+  event.currentTarget.src = "/placeholder-character.svg";
+}
+
+/**
+ * Visual team roster: only owned characters appear as mini cards (image +
+ * name) in the buyer's panel. Cards currently flying in from the auction
+ * stage stay hidden until the flight lands.
+ */
+function TeamRoster({
+  player,
+  entries,
+  arrivingIds,
+  showPrice = false,
+}: TeamRosterProps) {
+  return (
+    <div
+      className={`team-roster team-roster--${
+        player === "player1" ? "one" : "two"
+      }`}
+    >
+      {entries.map(({ character, result }) => {
+        const isArriving = Boolean(arrivingIds?.[character.id]);
+
+        return (
+          <div
+            className={`team-slot team-slot--filled${
+              isArriving ? " is-arriving" : ""
+            }`}
+            key={character.id}
+          >
+            <div className="team-slot__media" data-award-media={character.id}>
+              <img
+                src={character.imageUrl}
+                alt={character.name}
+                onError={handleImageError}
+              />
+            </div>
+            <span className="team-slot__name" title={character.name}>
+              {character.name}
+            </span>
+            {showPrice && (
+              <span className="team-slot__price">{getPriceLabel(result)}</span>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function findAwardMedia(characterId: string): HTMLElement | null {
+  const nodes = document.querySelectorAll<HTMLElement>("[data-award-media]");
+
+  for (const node of nodes) {
+    if (node.dataset.awardMedia === characterId) {
+      return node;
+    }
+  }
+
+  return null;
+}
+
+interface FlyingCardProps {
+  flight: Flight;
+  onDone: (flightId: string, characterId: string) => void;
+}
+
+function FlyingCard({ flight, onDone }: FlyingCardProps) {
+  const cardRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const element = cardRef.current;
+    if (!element) return;
+
+    let animation: Animation | null = null;
+    let cancelled = false;
+
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+
+      if (
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+      ) {
+        onDone(flight.id, flight.character.id);
+        return;
+      }
+
+      const target = findAwardMedia(flight.character.id);
+      const targetRect = target?.getBoundingClientRect();
+
+      if (!targetRect || targetRect.width <= 0 || targetRect.height <= 0) {
+        onDone(flight.id, flight.character.id);
+        return;
+      }
+
+      const { from } = flight;
+      const dx = targetRect.left - from.left;
+      const dy = targetRect.top - from.top;
+      const scaleX = targetRect.width / Math.max(1, from.width);
+      const scaleY = targetRect.height / Math.max(1, from.height);
+      const midX = dx * 0.5;
+      const midY = dy * 0.5 - 24;
+      const midScaleX = (1 + scaleX) / 2;
+      const midScaleY = (1 + scaleY) / 2;
+
+      animation = element.animate(
+        [
+          {
+            transform: "translate3d(0px, 0px, 0) scale(1, 1)",
+            offset: 0,
+          },
+          {
+            transform: `translate3d(${midX}px, ${midY}px, 0) scale(${midScaleX}, ${midScaleY})`,
+            offset: 0.55,
+          },
+          {
+            transform: `translate3d(${dx}px, ${dy}px, 0) scale(${scaleX}, ${scaleY})`,
+            offset: 1,
+          },
+        ],
+        {
+          duration: CARD_FLIGHT_DURATION_MS,
+          easing: "cubic-bezier(0.22, 0.61, 0.36, 1)",
+          fill: "forwards",
+        }
+      );
+
+      animation.onfinish = () => {
+        if (!cancelled) {
+          onDone(flight.id, flight.character.id);
+        }
+      };
+    }, flight.delay);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      animation?.cancel();
+    };
+  }, [flight, onDone]);
+
+  return (
+    <div
+      ref={cardRef}
+      className={`flying-card flying-card--${
+        flight.player === "player1" ? "one" : "two"
+      }`}
+      style={{
+        left: `${flight.from.left}px`,
+        top: `${flight.from.top}px`,
+        width: `${flight.from.width}px`,
+        height: `${flight.from.height}px`,
+      }}
+      aria-hidden="true"
+    >
+      <img
+        src={flight.character.imageUrl}
+        alt=""
+        onError={handleImageError}
+      />
+    </div>
+  );
+}
 
 interface PlayerPanelProps {
   player: AuctionPlayer;
   auction: AuctionState;
+  characters: Character[];
+  arrivingIds: Record<string, true>;
   onBid: (increment: BidIncrement) => void;
   onPass: () => void;
   onSkip: () => void;
   onAccept: () => void;
+  onTake: () => void;
 }
 
 function getPlayerActionHint(
@@ -38,6 +235,22 @@ function getPlayerActionHint(
   player: AuctionPlayer
 ): string {
   if (auction.stage !== "bidding") return "";
+
+  if (auction.phase === "zero-budget-choice") {
+    const opponentName = getAuctionPlayerName(otherPlayer(player));
+
+    if (auction.turn !== player) {
+      return `${getAuctionPlayerName(
+        auction.turn
+      )} has CR and chooses this card. If they PASS, it comes to you for free while you have an open slot; otherwise it is UNSOLD.`;
+    }
+
+    if (auction.players[player].filled >= auction.players[player].slots) {
+      return `Your team slots are full. PASS sends this card to ${opponentName} for free if they have an open slot; otherwise it is UNSOLD.`;
+    }
+
+    return `${opponentName} has 0 CR. TAKE this card for ${STARTING_BID} CR, or PASS to send it directly to ${opponentName} for free if they have an open slot — otherwise it is UNSOLD.`;
+  }
 
   if (auction.turn !== player) {
     return `Waiting for ${getAuctionPlayerName(auction.turn)}.`;
@@ -74,23 +287,30 @@ function getPlayerActionHint(
 function PlayerPanel({
   player,
   auction,
+  characters,
+  arrivingIds,
   onBid,
   onPass,
   onSkip,
   onAccept,
+  onTake,
 }: PlayerPanelProps) {
   const entry = auction.players[player];
+  const entries = getAssignedEntries(characters, auction, player);
   const isActive = auction.turn === player;
   const isSkipOffer = auction.phase === "skip-response";
+  const isZeroBudgetChoice = auction.phase === "zero-budget-choice";
   const number = player === "player1" ? "1" : "2";
   const teamNumber = player === "player1" ? "1" : "2";
   const toneClass = player === "player2" ? " arena-btn--violet" : "";
 
   const turnLabel = !isActive
     ? "WAITING"
-    : auction.phase === "open"
-      ? "YOUR TURN"
-      : "RESPOND";
+    : isZeroBudgetChoice
+      ? "CHOOSER"
+      : auction.phase === "open"
+        ? "YOUR TURN"
+        : "RESPOND";
 
   return (
     <section
@@ -110,17 +330,9 @@ function PlayerPanel({
       </header>
 
       <dl className="auction-stats">
-        <div className="auction-stat">
+        <div className="auction-stat auction-stat--budget">
           <dt>Remaining budget</dt>
-          <dd>
-            {entry.remainingBudget} / {entry.budget} CR
-          </dd>
-        </div>
-        <div className="auction-stat">
-          <dt>Filled team slots</dt>
-          <dd>
-            {entry.filled} / {entry.slots}
-          </dd>
+          <dd className="auction-stat__budget">{entry.remainingBudget} CR</dd>
         </div>
         <div className="auction-stat">
           <dt>Skip</dt>
@@ -130,8 +342,28 @@ function PlayerPanel({
         </div>
       </dl>
 
+      <div className="auction-team">
+        <p className="auction-team__label">TEAM {teamNumber} ROSTER</p>
+        <TeamRoster
+          player={player}
+          entries={entries}
+          arrivingIds={arrivingIds}
+        />
+      </div>
+
       <div className="auction-actions">
-        {isSkipOffer ? (
+        {isZeroBudgetChoice ? (
+          <div className="auction-bid-row auction-bid-row--single">
+            <button
+              type="button"
+              className={`arena-btn auction-action${toneClass}`}
+              onClick={onTake}
+              disabled={!canPlayerTake(auction, player)}
+            >
+              TAKE · {STARTING_BID} CR
+            </button>
+          </div>
+        ) : isSkipOffer ? (
           <button
             type="button"
             className={`arena-btn auction-action${toneClass}`}
@@ -171,14 +403,16 @@ function PlayerPanel({
           PASS
         </button>
 
-        <button
-          type="button"
-          className="arena-btn arena-btn--ghost auction-action"
-          onClick={onSkip}
-          disabled={!canPlayerSkip(auction, player)}
-        >
-          SKIP
-        </button>
+        {!isZeroBudgetChoice && (
+          <button
+            type="button"
+            className="arena-btn arena-btn--ghost auction-action"
+            onClick={onSkip}
+            disabled={!canPlayerSkip(auction, player)}
+          >
+            SKIP
+          </button>
+        )}
 
         <p className="auction-action-note">
           {getPlayerActionHint(auction, player)}
@@ -191,6 +425,10 @@ function PlayerPanel({
 function getAuctionPrompt(auction: AuctionState): string {
   const turnName = getAuctionPlayerName(auction.turn);
   const opponentName = getAuctionPlayerName(otherPlayer(auction.turn));
+
+  if (auction.phase === "zero-budget-choice") {
+    return `${opponentName} has 0 CR. ${turnName} chooses: TAKE this character for ${STARTING_BID} CR, or PASS to send it directly to ${opponentName} for free if their slots are open — otherwise it is UNSOLD.`;
+  }
 
   if (auction.phase === "pass-response") {
     return `${opponentName} passed. ${turnName} may take this character for ${getRequiredBid(
@@ -231,6 +469,10 @@ function getAuctionPrompt(auction: AuctionState): string {
 }
 
 function getBidCaption(auction: AuctionState): string {
+  if (auction.phase === "zero-budget-choice") {
+    return `CHOOSER · ${getAuctionPlayerName(auction.turn).toUpperCase()}`;
+  }
+
   if (auction.phase === "skip-response") {
     return "SKIP OFFER · ACCEPT FOR 0 CR";
   }
@@ -249,6 +491,14 @@ function getBidCaption(auction: AuctionState): string {
 function getPriceLabel(result: AuctionResult): string {
   if (result.acquisition === "auto") {
     return `AUTO · ${result.price} CR`;
+  }
+
+  if (result.acquisition === "take") {
+    return `TAKE · ${result.price} CR`;
+  }
+
+  if (result.acquisition === "gift") {
+    return "PASS · FREE";
   }
 
   if (result.acquisition === "free-skip") {
@@ -286,11 +536,18 @@ export const Auction = () => {
     passAuctionCharacter,
     useAuctionSkip,
     acceptAuctionOffer,
+    takeAuctionCharacter,
     newGame,
   } = useGame();
   const navigate = useNavigate();
   const [actionError, setActionError] = useState<string | null>(null);
+  const [flights, setFlights] = useState<Flight[]>([]);
+  const [arrivingIds, setArrivingIds] = useState<Record<string, true>>({});
   const lastActionAt = useRef(0);
+  const centerMediaRef = useRef<HTMLDivElement>(null);
+  const sourceRectRef = useRef<Flight["from"] | null>(null);
+  const previousResultsRef = useRef(auction.results);
+  const flightCounterRef = useRef(0);
 
   useEffect(() => {
     if (
@@ -302,6 +559,77 @@ export const Auction = () => {
     }
   }, [characters.length, auction.stage, status, setStatus]);
 
+  const handleFlightDone = useCallback(
+    (flightId: string, characterId: string) => {
+      setFlights((previous) =>
+        previous.filter((flight) => flight.id !== flightId)
+      );
+      setArrivingIds((previous) => {
+        if (!previous[characterId]) return previous;
+        const next = { ...previous };
+        delete next[characterId];
+        return next;
+      });
+    },
+    []
+  );
+
+  // Detect characters awarded by the latest action and launch their cards
+  // from the auction stage into the buyer's roster.
+  useEffect(() => {
+    const previousResults = previousResultsRef.current;
+    previousResultsRef.current = auction.results;
+
+    if (previousResults === auction.results) {
+      return;
+    }
+
+    const acquired: Array<{ character: Character; player: AuctionPlayer }> = [];
+
+    for (const character of characters) {
+      if (previousResults[character.id]) continue;
+      const result = auction.results[character.id];
+      if (result?.status === "player1" || result?.status === "player2") {
+        acquired.push({ character, player: result.status });
+      }
+    }
+
+    const source = sourceRectRef.current;
+    sourceRectRef.current = null;
+
+    if (
+      acquired.length === 0 ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+
+    const fallbackWidth = Math.min(220, Math.max(120, window.innerWidth * 0.18));
+    const from = source ?? {
+      left: window.innerWidth / 2 - fallbackWidth / 2,
+      top: window.innerHeight / 2 - fallbackWidth * 0.66,
+      width: fallbackWidth,
+      height: fallbackWidth * 1.33,
+    };
+
+    const nextFlights: Flight[] = acquired.map((entry, index) => ({
+      id: `flight-${++flightCounterRef.current}`,
+      character: entry.character,
+      player: entry.player,
+      from,
+      delay: index * 150,
+    }));
+
+    setArrivingIds((previous) => {
+      const next = { ...previous };
+      for (const entry of acquired) {
+        next[entry.character.id] = true;
+      }
+      return next;
+    });
+    setFlights((previous) => [...previous, ...nextFlights]);
+  }, [auction.results, characters]);
+
   const runAction = (action: () => AuctionActionOutcome) => {
     // A single click can finalize a character and advance to the next one.
     // Without a short debounce, a double-click could land on the new
@@ -311,10 +639,23 @@ export const Auction = () => {
       return;
     }
 
+    const mediaRect = centerMediaRef.current?.getBoundingClientRect();
+    sourceRectRef.current =
+      mediaRect && mediaRect.width > 0 && mediaRect.height > 0
+        ? {
+            left: mediaRect.left,
+            top: mediaRect.top,
+            width: mediaRect.width,
+            height: mediaRect.height,
+          }
+        : null;
+
     const result = action();
 
     if (result.ok) {
       lastActionAt.current = now;
+    } else {
+      sourceRectRef.current = null;
     }
 
     setActionError(
@@ -366,7 +707,7 @@ export const Auction = () => {
 
     const renderTeamPanel = (
       player: AuctionPlayer,
-      entries: Array<{ character: Character; result: AuctionResult }>
+      entries: TeamEntry[]
     ) => {
       const playerNumber = player === "player1" ? "1" : "2";
       const playerState = auction.players[player];
@@ -378,29 +719,18 @@ export const Auction = () => {
           }`}
         >
           <header className="team-panel__header">
-            <h2 className="arena-panel__title">
-              PLAYER {playerNumber} — {entries.length} / {playerState.slots}{" "}
-              SLOTS
-            </h2>
-            <span>
-              {playerState.remainingBudget} / {playerState.budget} CR LEFT
+            <h2 className="arena-panel__title">PLAYER {playerNumber}</h2>
+            <span className="team-panel__budget">
+              {playerState.remainingBudget} CR LEFT
             </span>
           </header>
 
-          {entries.length > 0 ? (
-            <ul className="team-list">
-              {entries.map(({ character, result }) => (
-                <li key={character.id}>
-                  <span>{character.name}</span>
-                  <span className="auction-summary__price">
-                    {getPriceLabel(result)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="arena-hint">No characters assigned to this player.</p>
-          )}
+          <TeamRoster
+            player={player}
+            entries={entries}
+            arrivingIds={arrivingIds}
+            showPrice
+          />
         </div>
       );
     };
@@ -461,6 +791,14 @@ export const Auction = () => {
             </div>
           </section>
         </main>
+
+        {flights.map((flight) => (
+          <FlyingCard
+            key={flight.id}
+            flight={flight}
+            onDone={handleFlightDone}
+          />
+        ))}
       </div>
     );
   }
@@ -515,12 +853,15 @@ export const Auction = () => {
           <PlayerPanel
             player="player1"
             auction={auction}
+            characters={characters}
+            arrivingIds={arrivingIds}
             onBid={(increment) =>
               runAction(() => placeAuctionBid("player1", increment))
             }
             onPass={() => runAction(() => passAuctionCharacter("player1"))}
             onSkip={() => runAction(() => useAuctionSkip("player1"))}
             onAccept={() => runAction(() => acceptAuctionOffer("player1"))}
+            onTake={() => runAction(() => takeAuctionCharacter("player1"))}
           />
 
           <section
@@ -534,14 +875,11 @@ export const Auction = () => {
               </strong>
             </div>
 
-            <div className="auction-character__media">
+            <div className="auction-character__media" ref={centerMediaRef}>
               <img
                 src={currentCharacter.imageUrl}
                 alt={currentCharacter.name}
-                onError={(event) => {
-                  event.currentTarget.onerror = null;
-                  event.currentTarget.src = "/placeholder-character.svg";
-                }}
+                onError={handleImageError}
               />
             </div>
 
@@ -550,7 +888,11 @@ export const Auction = () => {
             </h2>
 
             <div className="auction-center__bid">
-              <span>CURRENT BID</span>
+              <span>
+                {auction.phase === "zero-budget-choice"
+                  ? "TAKE PRICE"
+                  : "CURRENT BID"}
+              </span>
               <strong>{displayBid === 0 ? "FREE" : `${displayBid} CR`}</strong>
               <small>{getBidCaption(auction)}</small>
             </div>
@@ -563,12 +905,15 @@ export const Auction = () => {
           <PlayerPanel
             player="player2"
             auction={auction}
+            characters={characters}
+            arrivingIds={arrivingIds}
             onBid={(increment) =>
               runAction(() => placeAuctionBid("player2", increment))
             }
             onPass={() => runAction(() => passAuctionCharacter("player2"))}
             onSkip={() => runAction(() => useAuctionSkip("player2"))}
             onAccept={() => runAction(() => acceptAuctionOffer("player2"))}
+            onTake={() => runAction(() => takeAuctionCharacter("player2"))}
           />
         </section>
 
@@ -578,6 +923,14 @@ export const Auction = () => {
           </p>
         )}
       </main>
+
+      {flights.map((flight) => (
+        <FlyingCard
+          key={flight.id}
+          flight={flight}
+          onDone={handleFlightDone}
+        />
+      ))}
     </div>
   );
 };
