@@ -439,8 +439,8 @@ registerKnownTopicAliases(
   ["Star Wars"]
 );
 registerKnownTopicAliases(
-  { universe: "Marvel", searchTitle: "Marvel Comics" },
-  ["Marvel", "Marvel Comics"]
+  { universe: "Marvel", searchTitle: "Marvel Cinematic Universe" },
+  ["Marvel", "Marvel Comics", "Marvel Cinematic Universe", "MCU", "Avengers"]
 );
 registerKnownTopicAliases(
   { universe: "DC Comics", searchTitle: "DC Comics" },
@@ -481,6 +481,10 @@ registerKnownTopicAliases(
 registerKnownTopicAliases(
   { universe: "Chainsaw Man", searchTitle: "Chainsaw Man" },
   ["Chainsaw Man"]
+);
+registerKnownTopicAliases(
+  { universe: "Solo Leveling", searchTitle: "Solo Leveling" },
+  ["Solo Leveling", "Solo Levelling", "Only I Level Up", "Na Honjaman Level Up"]
 );
 
 const AMBIGUOUS_TOPIC_QUESTIONS: Record<string, string> = {

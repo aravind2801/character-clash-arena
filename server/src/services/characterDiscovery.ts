@@ -20,6 +20,16 @@ import {
   recordGeneratedRoster,
   type RotationContext,
 } from "./rosterHistory";
+import {
+  BEN10_ALIEN_ENTRIES,
+  BEN10_ALIEN_PAGE_TITLES,
+} from "./ben10Roster";
+import { MARVEL_MCU_ENTRIES } from "./marvelRoster";
+import {
+  applySoloLevelingRosterRules,
+  isSoloLevelingTopic,
+} from "./soloLevelingRules";
+import { SOLO_LEVELING_ROSTER_ENTRIES } from "./soloLevelingRoster";
 
 dotenv.config();
 
@@ -58,6 +68,7 @@ const jsonCache = new Map<string, CacheEntry<unknown>>();
 const thumbnailCache = new Map<string, CacheEntry<string>>();
 const anilistCache = new Map<string, CacheEntry<CharacterInfo[]>>();
 const wikipediaCache = new Map<string, CacheEntry<CharacterInfo[]>>();
+const curatedFandomCache = new Map<string, CacheEntry<CharacterInfo[]>>();
 
 function readCache<T>(
   cache: Map<string, CacheEntry<T>>,
@@ -269,6 +280,16 @@ interface TopicConfig {
 const TOPIC_CONFIGS: TopicConfig[] = [
   { canonical: "Ben 10", sourceTitle: "Ben 10", aliases: ["Ben Ten", "Ben10"] },
   {
+    canonical: "Marvel",
+    sourceTitle: "Marvel Cinematic Universe",
+    aliases: [
+      "Marvel Comics",
+      "Marvel Cinematic Universe",
+      "MCU",
+      "Avengers",
+    ],
+  },
+  {
     canonical: "Chhota Bheem",
     sourceTitle: "Chhota Bheem",
     aliases: ["Chota Bheem", "Chotta Bheem"],
@@ -355,6 +376,11 @@ const TOPIC_CONFIGS: TopicConfig[] = [
     ],
   },
   { canonical: "Black Clover", sourceTitle: "Black Clover", aliases: [] },
+  {
+    canonical: "Solo Leveling",
+    sourceTitle: "Solo Leveling",
+    aliases: ["Solo Levelling", "Only I Level Up", "Na Honjaman Level Up"],
+  },
 ];
 
 const TOPIC_LOOKUP = new Map<string, TopicConfig>();
@@ -408,12 +434,45 @@ interface FandomWikiConfig {
    * because they have a page on the wiki.
    */
   requireTopicEvidence: boolean;
+  /**
+   * Exact page titles that are allowed for this universe. When present the
+   * generic category crawl is skipped and only these verified pages are used
+   * (Ben 10: alien transformations only).
+   */
+  allowedTitles?: ReadonlyArray<string>;
+  /**
+   * Hand-picked official artwork for allowed pages, keyed by normalised page
+   * title. The Ben 10 wiki mixes Classic/Omniverse renders with Reboot,
+   * Dynamite and alternate-counterpart files on the same page, so the lead
+   * image is pinned per alien instead of trusting pageimages.
+   */
+  preferredImages?: ReadonlyMap<string, string>;
 }
 
 const FANDOM_WIKIS = new Map<string, FandomWikiConfig>();
 
+const BEN10_PREFERRED_IMAGES = new Map(
+  BEN10_ALIEN_ENTRIES.map((entry) => [
+    normalizeTitle(entry.page),
+    entry.image,
+  ])
+);
+
 for (const config of [
-  { topic: "Ben 10", subdomain: "ben10", categories: ["Category:Main Characters", "Category:Aliens", "Category:Transformations", "Category:Characters"], requireTopicEvidence: false },
+  {
+    topic: "Ben 10",
+    subdomain: "ben10",
+    categories: ["Category:Transformations"],
+    requireTopicEvidence: false,
+    allowedTitles: BEN10_ALIEN_PAGE_TITLES,
+    preferredImages: BEN10_PREFERRED_IMAGES,
+  },
+  {
+    topic: "Marvel",
+    subdomain: "marvelcinematicuniverse",
+    categories: [],
+    requireTopicEvidence: false,
+  },
   { topic: "Chhota Bheem", subdomain: "chhotabheem", categories: ["Category:Characters"], requireTopicEvidence: false },
   { topic: "Jackie Chan Adventures", subdomain: "jackiechanadventures", categories: ["Category:Characters"], requireTopicEvidence: false },
   { topic: "Doraemon", subdomain: "doraemon", categories: ["Category:Characters"], requireTopicEvidence: false },
@@ -440,6 +499,10 @@ for (const config of [
     subdomain: config.subdomain,
     categories: config.categories,
     requireTopicEvidence: config.requireTopicEvidence,
+    allowedTitles:
+      "allowedTitles" in config ? config.allowedTitles : undefined,
+    preferredImages:
+      "preferredImages" in config ? config.preferredImages : undefined,
   });
 }
 
@@ -449,6 +512,8 @@ const FANDOM_ONLY_TOPICS = new Set([
   "dune",
   "avatar franchise",
   "avatar (franchise)",
+  "ben 10",
+  "marvel",
 ]);
 
 interface FandomPage {
@@ -1355,8 +1420,11 @@ async function fetchFandomPages(
 ): Promise<FandomPage[]> {
   const batches: string[][] = [];
 
-  for (let index = 0; index < titles.length; index += 20) {
-    batches.push(titles.slice(index, index + 20));
+  // Keep each batch small: MediaWiki caps category results per request, and
+  // 20+ titles with full category lists can silently truncate the last pages'
+  // categories (which made Ben 10 transformations look uncategorised).
+  for (let index = 0; index < titles.length; index += 10) {
+    batches.push(titles.slice(index, index + 10));
   }
 
   const results: FandomPage[][] = batches.map(() => []);
@@ -1394,7 +1462,7 @@ async function fetchFandomPages(
 
   await Promise.all(
     Array.from(
-      { length: Math.min(5, Math.max(1, batches.length)) },
+      { length: Math.min(8, Math.max(1, batches.length)) },
       () => worker()
     )
   );
@@ -1520,6 +1588,20 @@ interface FandomImageInfoPage {
   }>;
 }
 
+/**
+ * Filename lookup key that preserves non-Latin characters. `normalizeTitle`
+ * strips everything outside a-z0-9, which makes distinct Korean wiki files
+ * like "병규1.jpg" and "신상1.jpg" collide on the same key.
+ */
+function normalizeFandomFilenameKey(value: string): string {
+  return value
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/_/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 async function resolveFandomImageUrls(
   subdomain: string,
   filenames: string[]
@@ -1528,7 +1610,7 @@ async function resolveFandomImageUrls(
   const unique = new Map<string, string>();
 
   for (const filename of filenames) {
-    const key = normalizeTitle(filename);
+    const key = normalizeFandomFilenameKey(filename);
     if (key && !unique.has(key)) unique.set(key, filename);
   }
 
@@ -1549,7 +1631,11 @@ async function resolveFandomImageUrls(
 
       try {
         const data = await fetchJson<{
-          query?: { pages?: Record<string, FandomImageInfoPage> };
+          query?: {
+            pages?: Record<string, FandomImageInfoPage>;
+            redirects?: Array<{ from?: string; to?: string }>;
+            normalized?: Array<{ from?: string; to?: string }>;
+          };
         }>(
           fandomApiUrl(subdomain, {
             action: "query",
@@ -1557,8 +1643,11 @@ async function resolveFandomImageUrls(
             prop: "imageinfo",
             iiprop: "url|size",
             iiurlwidth: "512",
+            redirects: "1",
           })
         );
+
+        const batchResolved = new Map<string, string>();
 
         for (const page of Object.values(data.query?.pages ?? {})) {
           const info = page.imageinfo?.[0];
@@ -1572,12 +1661,35 @@ async function resolveFandomImageUrls(
           if (width > 0 && height > 0 && (width < 80 || height < 80)) continue;
 
           const returned = (page.title ?? "").replace(/^File:/i, "");
-          const key = normalizeTitle(returned);
+          const key = normalizeFandomFilenameKey(returned);
           if (!key) continue;
 
           const servedFilename = imageFilenameFromUrl(url);
           if (!isUsableFandomFilename(servedFilename)) continue;
 
+          batchResolved.set(key, url);
+        }
+
+        // File redirects (e.g. File:20298.png -> File:Wolfy.png) return the
+        // target page title, so also index the URL under every requested
+        // alias/normalised title that points at a resolved file.
+        for (const alias of [
+          ...(data.query?.redirects ?? []),
+          ...(data.query?.normalized ?? []),
+        ]) {
+          const fromKey = normalizeFandomFilenameKey(
+            (alias.from ?? "").replace(/^File:/i, "")
+          );
+          const toKey = normalizeFandomFilenameKey(
+            (alias.to ?? "").replace(/^File:/i, "")
+          );
+          const url = toKey ? batchResolved.get(toKey) : undefined;
+          if (fromKey && url) {
+            batchResolved.set(fromKey, url);
+          }
+        }
+
+        for (const [key, url] of batchResolved) {
           resolved.set(key, url);
         }
       } catch (error) {
@@ -1648,7 +1760,7 @@ async function resolveFandomLeadImages(
     );
 
     for (const entry of pending) {
-      const url = resolved.get(normalizeTitle(entry.filename));
+      const url = resolved.get(normalizeFandomFilenameKey(entry.filename));
       if (!url) continue;
       const filename = imageFilenameFromUrl(url);
       if (!isUsableFandomFilename(filename)) continue;
@@ -2163,6 +2275,13 @@ function isVerifiedFandomCharacterPage(
     categories: ReadonlyArray<string>;
     requireTopicEvidence: boolean;
     fromCharacterCategory: boolean;
+    /**
+     * Curated allowlist pages are already confirmed transformation pages.
+     * Some of them use a wiki-specific {{Disambig|main=...}} hatnote to link
+     * their normal form or debut episode, which is not a real disambiguation
+     * page, so that check is skipped for them.
+     */
+    curatedAllowlist?: boolean;
   }
 ): boolean {
   const title = page.title?.trim() ?? "";
@@ -2206,7 +2325,10 @@ function isVerifiedFandomCharacterPage(
     return false;
   }
 
-  if (isFandomPlainDisambiguation(raw, fandomWikitextToProse(raw))) {
+  if (
+    !options.curatedAllowlist &&
+    isFandomPlainDisambiguation(raw, fandomWikitextToProse(raw))
+  ) {
     return false;
   }
 
@@ -3610,6 +3732,36 @@ function mergeCharacterLists(
 }
 
 /**
+ * Replaces AniList screenshots with the curated Solo Leveling Wiki portraits
+ * so every card clearly identifies the exact character. If the wiki image
+ * lookup is temporarily unavailable the existing verified image is kept.
+ */
+async function applySoloLevelingPinnedImages(
+  characters: CharacterInfo[]
+): Promise<CharacterInfo[]> {
+  if (!characters.length) return characters;
+
+  const imageByCharacterName = new Map(
+    SOLO_LEVELING_ROSTER_ENTRIES.map((entry) => [entry.name, entry.image])
+  );
+  const filenames = characters
+    .map((character) => imageByCharacterName.get(character.name))
+    .filter((filename): filename is string => Boolean(filename));
+
+  if (!filenames.length) return characters;
+
+  const resolved = await resolveFandomImageUrls("solo-leveling", filenames);
+  if (!resolved.size) return characters;
+
+  return characters.map((character) => {
+    const filename = imageByCharacterName.get(character.name);
+    if (!filename) return character;
+    const imageUrl = resolved.get(normalizeFandomFilenameKey(filename));
+    return imageUrl ? { ...character, imageUrl } : character;
+  });
+}
+
+/**
  * AniList discovery – searches anime and manga titles by name and returns the
  * main and supporting cast of the best-matching series.  This covers any anime
  * or manga topic, including ones with no community wiki configured.
@@ -3680,6 +3832,11 @@ export async function discoverFromAniList(
 
   if (!pool.length) {
     pool = await collectByTier(1);
+  }
+
+  if (isSoloLevelingTopic(topic) || isSoloLevelingTopic(search)) {
+    pool = applySoloLevelingRosterRules(pool);
+    pool = await applySoloLevelingPinnedImages(pool);
   }
 
   writeCache(anilistCache, cacheKey, pool);
@@ -4384,6 +4541,248 @@ async function findFandomCharacterCategories(
   return categories;
 }
 
+/**
+ * Loads an explicit allowlist of community-wiki page titles (Ben 10 alien
+ * transformations). Only pages that exist, carry a transformation/alien
+ * category, pass the wiki identity checks and have a verified lead image are
+ * returned, so human characters can never enter the roster.
+ */
+async function discoverFromAllowedFandomTitles(
+  topic: string,
+  subdomain: string,
+  allowedTitles: ReadonlyArray<string>,
+  preferredImages?: ReadonlyMap<string, string>
+): Promise<CharacterInfo[]> {
+  const cacheKey = `allowed:${subdomain}:${normalizeTopic(topic)}`;
+  const cached = readCache(curatedFandomCache, cacheKey);
+  if (cached) return cached;
+
+  const verifiedUniverse = resolveTopic(topic).canonical;
+  const topicAliases = collectTopicAliases(topic, verifiedUniverse);
+  const pages = await fetchFandomPages(subdomain, [...allowedTitles]);
+  const pageByTitle = new Map<string, FandomPage>();
+
+  for (const page of pages) {
+    const title = page.title?.trim() ?? "";
+    if (
+      !title ||
+      page.ns !== 0 ||
+      page.missing !== undefined ||
+      page.redirect !== undefined
+    ) {
+      continue;
+    }
+    pageByTitle.set(normalizeTitle(title), page);
+  }
+
+  const eligible: Array<{
+    title: string;
+    index: number;
+    page: FandomPage;
+    categories: string[];
+  }> = [];
+
+  for (let index = 0; index < allowedTitles.length; index += 1) {
+    const title = allowedTitles[index];
+    const page = pageByTitle.get(normalizeTitle(title));
+    if (!page) continue;
+
+    const categories = (page.categories ?? [])
+      .filter((category): category is { title: string } => !!category?.title)
+      .map((category) => category.title ?? "");
+
+    if (categories.some(isHardRejectFandomCategory)) continue;
+
+    const isAlienTransformation = categories.some((category) =>
+      /\b(?:transformations?|aliens?)\b/.test(fandomCategoryName(category))
+    );
+    if (!isAlienTransformation) continue;
+    if ((page.length ?? 0) < 250) continue;
+
+    if (
+      !isVerifiedFandomCharacterPage(page, {
+        subdomain,
+        topicAliases,
+        categories,
+        requireTopicEvidence: false,
+        fromCharacterCategory: true,
+        curatedAllowlist: true,
+      })
+    ) {
+      continue;
+    }
+
+    eligible.push({ title, index, page, categories });
+  }
+
+  const resolvedImages = new Map<string, string>();
+  const pinnedPending: Array<{ key: string; filename: string }> = [];
+  const pagesNeedingLead: FandomPage[] = [];
+
+  for (const entry of eligible) {
+    const key = fandomPageImageKey(entry.page);
+    const pinned = preferredImages?.get(normalizeTitle(entry.title));
+    if (pinned) {
+      pinnedPending.push({ key, filename: pinned });
+    } else {
+      pagesNeedingLead.push(entry.page);
+    }
+  }
+
+  if (pinnedPending.length) {
+    const resolved = await resolveFandomImageUrls(
+      subdomain,
+      pinnedPending.map((entry) => entry.filename)
+    );
+    for (const entry of pinnedPending) {
+      const url = resolved.get(normalizeFandomFilenameKey(entry.filename));
+      if (url) resolvedImages.set(entry.key, url);
+    }
+  }
+
+  if (pagesNeedingLead.length) {
+    const leadImages = await resolveFandomLeadImages(subdomain, pagesNeedingLead);
+    for (const [key, url] of leadImages) {
+      if (!resolvedImages.has(key)) resolvedImages.set(key, url);
+    }
+  }
+
+  const pool: CharacterInfo[] = [];
+
+  for (const entry of eligible) {
+    const name = cleanName(entry.title);
+    const imageUrl =
+      resolvedImages.get(fandomPageImageKey(entry.page)) ?? "";
+    if (!imageUrl) continue;
+
+    const raw = entry.page.revisions?.[0]?.slots?.main?.["*"] ?? "";
+    const pinnedFilename = preferredImages?.get(normalizeTitle(entry.title));
+    const verificationUrl = pinnedFilename
+      ? `https://static.wikia.nocookie.net/x/images/x/${encodeURIComponent(
+          pinnedFilename
+        )}`
+      : imageUrl;
+    if (!isFandomPageImageVerified(verificationUrl, raw, name)) continue;
+
+    if (
+      !isUsableCharacterIdentity({
+        id: "curated-preview",
+        name,
+        universe: topic,
+        extract: "",
+        imageUrl,
+      })
+    ) {
+      continue;
+    }
+
+    pool.push({
+      id: `fandom-${subdomain}-${entry.page.pageid ?? normalizeTitle(entry.title)}`,
+      name,
+      universe: topic,
+      extract: "",
+      imageUrl,
+      sourcePopularity:
+        (allowedTitles.length - entry.index) * 10000 +
+        Math.min(entry.page.length ?? 0, 100000),
+      classificationText: entry.categories.join(" | "),
+      sourceVerified: true,
+      sourceUniverse: verifiedUniverse,
+    });
+  }
+
+  writeCache(curatedFandomCache, cacheKey, pool);
+  return pool;
+}
+
+/**
+ * Curated Marvel Cinematic Universe roster (Avengers / MCU film characters).
+ * Page titles, display names and tiers come from marvelRoster.ts; artwork is
+ * resolved from the Marvel Cinematic Universe Wiki so comic-only characters
+ * and unrelated Marvel Comics entries can never appear.
+ */
+async function discoverMarvelMcuRoster(): Promise<CharacterInfo[]> {
+  const cacheKey = "marvel-mcu";
+  const cached = readCache(curatedFandomCache, cacheKey);
+  if (cached) return cached;
+
+  const subdomain = "marvelcinematicuniverse";
+  const pages = await fetchFandomPages(
+    subdomain,
+    MARVEL_MCU_ENTRIES.map((entry) => entry.page)
+  );
+  const pageByTitle = new Map<string, FandomPage>();
+
+  for (const page of pages) {
+    const title = page.title?.trim() ?? "";
+    if (
+      !title ||
+      page.ns !== 0 ||
+      page.missing !== undefined ||
+      page.redirect !== undefined
+    ) {
+      continue;
+    }
+    pageByTitle.set(normalizeTitle(title), page);
+  }
+
+  const ordered: Array<{
+    entry: (typeof MARVEL_MCU_ENTRIES)[number];
+    index: number;
+    page: FandomPage;
+  }> = [];
+
+  for (let index = 0; index < MARVEL_MCU_ENTRIES.length; index += 1) {
+    const entry = MARVEL_MCU_ENTRIES[index];
+    const page = pageByTitle.get(normalizeTitle(entry.page));
+    if (!page) continue;
+
+    const raw = page.revisions?.[0]?.slots?.main?.["*"] ?? "";
+    if (!raw || (page.length ?? 0) < 250) continue;
+    ordered.push({ entry, index, page });
+  }
+
+  const resolvedImages = await resolveFandomLeadImages(
+    subdomain,
+    ordered.map((item) => item.page)
+  );
+  const pool: CharacterInfo[] = [];
+
+  for (const item of ordered) {
+    const imageUrl =
+      resolvedImages.get(fandomPageImageKey(item.page)) ?? "";
+    if (!imageUrl) continue;
+
+    if (
+      !isUsableCharacterIdentity({
+        id: "mcu-preview",
+        name: item.entry.name,
+        universe: "Marvel",
+        extract: "",
+        imageUrl,
+      })
+    ) {
+      continue;
+    }
+
+    pool.push({
+      id: `fandom-mcu-${normalizeTitle(item.entry.page).replace(/\s+/g, "-")}`,
+      name: item.entry.name,
+      universe: "Marvel",
+      extract: item.entry.description,
+      imageUrl,
+      sourcePopularity:
+        (MARVEL_MCU_ENTRIES.length - item.index) * 10000,
+      fixedTier: item.entry.tier,
+      sourceVerified: true,
+      sourceUniverse: "Marvel",
+    });
+  }
+
+  writeCache(curatedFandomCache, cacheKey, pool);
+  return pool;
+}
+
 /** Fandom community-wiki fallback.  Queries category members and Mostlinked
  * rankings, validates pages through categories, page length, title, and
  * images, then ranks by linkValue * 10000 + pageLength. */
@@ -4396,6 +4795,19 @@ export async function discoverFromFandom(
 
   if (!config) {
     return [];
+  }
+
+  if (normalizeTopic(topic) === "marvel") {
+    return discoverMarvelMcuRoster();
+  }
+
+  if (config.allowedTitles?.length) {
+    return discoverFromAllowedFandomTitles(
+      topic,
+      config.subdomain,
+      config.allowedTitles,
+      config.preferredImages
+    );
   }
 
   const defaultPoolTarget = Math.max(40, requested * 3);

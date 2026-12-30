@@ -1679,6 +1679,15 @@ button {
   line-height: 1.45;
 }
 
+.auction-character__type {
+  color: var(--cyan);
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
 .auction-log {
   display: flex;
   flex-wrap: wrap;

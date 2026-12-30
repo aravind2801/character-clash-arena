@@ -488,6 +488,20 @@ function getBidCaption(auction: AuctionState): string {
   return "STARTING BID";
 }
 
+function getPokemonTypeLabel(character: Character): string | null {
+  const types = character.combat?.pokemon?.types ?? [];
+  const names = types
+    .map((type) => type.trim())
+    .filter(Boolean)
+    .map((type) => type.charAt(0).toUpperCase() + type.slice(1).toLowerCase());
+
+  if (names.length === 0) {
+    return null;
+  }
+
+  return `${names.join(" and ")} type`;
+}
+
 function getPriceLabel(result: AuctionResult): string {
   if (result.acquisition === "auto") {
     return `AUTO · ${result.price} CR`;
@@ -839,6 +853,7 @@ export const Auction = () => {
       : auction.highestBidder
         ? auction.currentBid
         : STARTING_BID;
+  const pokemonTypeLabel = getPokemonTypeLabel(currentCharacter);
 
   return (
     <div className="arena-page">
@@ -897,9 +912,13 @@ export const Auction = () => {
               <small>{getBidCaption(auction)}</small>
             </div>
 
-            <p className="auction-center__status" aria-live="polite">
-              {getAuctionPrompt(auction)}
-            </p>
+            {pokemonTypeLabel ? (
+              <p className="auction-character__type">{pokemonTypeLabel}</p>
+            ) : (
+              <p className="auction-center__status" aria-live="polite">
+                {getAuctionPrompt(auction)}
+              </p>
+            )}
           </section>
 
           <PlayerPanel
